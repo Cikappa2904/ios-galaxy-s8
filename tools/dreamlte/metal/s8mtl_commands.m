@@ -387,8 +387,10 @@ void s8_shadow_refresh(void);
 				s8_shot(p->target);
 				/* snapshot frames of an app (8 passes or more): the screen
 				 * after every pass, for the first 6 of them */
-				if (app)
+				if (app) {
 					s8_mini(p->target, app, i);
+					s8d_draw_dump(_draw, app, p->gpu);
+				}
 				/* where the colours go (boot tex1: the display only blue):
 				 * two raw texels of each of the first 80 full-screen
 				 * passes, centre and lower left */

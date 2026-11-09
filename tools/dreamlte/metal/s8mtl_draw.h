@@ -86,6 +86,8 @@ void s8d_cmdbuf_free(struct s8d_cmdbuf *cb);
  * (Metal: buffer contents count as of the commit); copies counted, and
  * those whose source changed since. Call right before running it. */
 void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *changed);
+/* The draws of pass idx as encoded, after it ran (snapshot frame app). */
+void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx);
 
 /* Render pass: load is MTLLoadAction (0 don't care, 1 load, 2 clear).
  * Returns the pass index for s8d_pass_execute, or -1 (the pass is skipped,

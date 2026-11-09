@@ -1080,7 +1080,29 @@ struct s8_late {
 	uint32_t len;
 };
 
+/* What each draw was encoded with, printed for the snapshot frames of an
+ * app (s8d_draw_dump) next to the per-pass pictures: Settings frames whose
+ * passes draw nothing (boot draws: 40 and 56 draws, the screen unchanged).
+ * Index range as encoded and as of the commit, whether the vertex/fragment
+ * buffer data changed in between, and the positions the vertex job wrote. */
+struct s8_drec {
+	int pass;
+	unsigned pl, prim, count, inst, isz, lo, range, lo2, range2, line;
+	const void *ic;
+	const float *pos;
+	unsigned pos_stride;
+	uint64_t vh, fh;                /* hashes at encode */
+	bool vch, fch;                  /* changed by the commit */
+	const void *vcpu[4], *fcpu[4];
+	uint32_t vlen[4], flen[4];
+	float vp[4];
+	unsigned sc[4];
+	bool sc_set;
+};
+
 struct s8d_cmdbuf {
+	struct s8_drec *drec;
+	unsigned ndrec, drec_cap;
 	struct s8_late *late;
 	unsigned nlate, late_cap;
 	struct s8_arena arena;
@@ -1124,11 +1146,91 @@ static void s8_late_note(struct s8d_cmdbuf *cb, void *dst, const void *src, uint
 	cb->late[cb->nlate++] = (struct s8_late){ dst, src, (uint32_t)len };
 }
 
+static uint64_t s8_drec_hash(const void *const *cpu, const uint32_t *len)
+{
+	uint64_t h = 0xcbf29ce484222325ULL;
+	for (unsigned b = 0; b < 4; b++)
+		for (uint32_t i = 0; cpu[b] != NULL && i < len[b]; i++)
+			h = (h ^ ((const uint8_t *)cpu[b])[i]) * 0x100000001b3ULL;
+	return h;
+}
+
+static void s8_drec_range(const void *ic, unsigned isz, unsigned count, unsigned *lo, unsigned *range)
+{
+	uint32_t l = UINT32_MAX, hi = 0;
+	for (unsigned i = 0; i < count; i++) {
+		uint32_t v = isz == 2 ? ((const uint16_t *)ic)[i] : ((const uint32_t *)ic)[i];
+		l = MIN2(l, v);
+		hi = MAX2(hi, v);
+	}
+	*lo = l;
+	*range = hi - l + 1;
+}
+
+static struct s8_drec *s8_drec_new(struct s8d_cmdbuf *cb)
+{
+	if (cb->ndrec == cb->drec_cap) {
+		unsigned cap = cb->drec_cap ? cb->drec_cap * 2 : 64;
+		if (cap > 4096)
+			return NULL;
+		struct s8_drec *r = realloc(cb->drec, cap * sizeof(*r));
+		if (r == NULL)
+			return NULL;
+		cb->drec = r;
+		cb->drec_cap = cap;
+	}
+	struct s8_drec *r = &cb->drec[cb->ndrec++];
+	memset(r, 0, sizeof(*r));
+	return r;
+}
+
+void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
+{
+	static unsigned lines;
+	if (cb == NULL)
+		return;
+	for (unsigned i = 0; i < cb->ndrec && lines < 7000; i++) {
+		struct s8_drec *r = &cb->drec[i];
+		if (r->pass != idx)
+			continue;
+		lines += 2;
+		s8_log("MTL dr %u %d.%u pl%u p%u n%u i%u x%u r%u+%u/%u+%u sk%u %c%c vp%.0fx%.0f sc%d %u,%u %ux%u", app, idx, i,
+		    r->pl, r->prim, r->count, r->inst, r->isz, r->lo, r->range, r->lo2, r->range2, r->line,
+		    r->vch ? 'V' : '-', r->fch ? 'F' : '-', r->vp[2], r->vp[3], r->sc_set, r->sc[0], r->sc[1], r->sc[2],
+		    r->sc[3]);
+		if (r->pos != NULL && !r->line) {
+			const float *q = r->pos;
+			unsigned s = r->pos_stride / 4, n = MIN2(r->range, 4);
+			float v[16] = { 0 };
+			for (unsigned k = 0; k < n; k++)
+				memcpy(&v[k * 4], q + k * s, 16);
+			s8_log("MTL dq %u %d.%u: %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g", app,
+			    idx, i, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
+			    v[14], v[15]);
+		}
+	}
+}
+
 void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *changed)
 {
 	*copies = *changed = 0;
 	if (cb == NULL)
 		return;
+	static unsigned idx_logged;
+	for (unsigned i = 0; i < cb->ndrec; i++) {
+		struct s8_drec *r = &cb->drec[i];
+		if (r->ic != NULL) {
+			s8_drec_range(r->ic, r->isz, r->count, &r->lo2, &r->range2);
+			if ((r->lo2 != r->lo || r->range2 != r->range) && idx_logged++ < 40)
+				s8_log("MTL late indices: draw %u pass %d n %u: range %u+%u encoded, %u+%u at commit", i,
+				    r->pass, r->count, r->lo, r->range, r->lo2, r->range2);
+		} else {
+			r->lo2 = r->lo;
+			r->range2 = r->range;
+		}
+		r->vch = s8_drec_hash(r->vcpu, r->vlen) != r->vh;
+		r->fch = s8_drec_hash(r->fcpu, r->flen) != r->fh;
+	}
 	for (unsigned i = 0; i < cb->nlate; i++) {
 		struct s8_late *l = &cb->late[i];
 		(*copies)++;
@@ -1144,6 +1246,7 @@ void s8d_cmdbuf_free(struct s8d_cmdbuf *cb)
 	if (cb == NULL)
 		return;
 	free(cb->late);
+	free(cb->drec);
 	s8_arena_release(&cb->arena);
 	free(cb->passes);
 	free(cb);
@@ -1696,8 +1799,34 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	struct s8d_pipeline *pl = cb->pipeline;
 	if (p == NULL || count == 0 || instances == 0)
 		return;
+	struct s8_drec *rec = s8_drec_new(cb);
+#define S8_SKIP (p->skipped++, rec != NULL ? (void)(rec->line = __LINE__) : (void)0)
+	if (rec != NULL) {
+		rec->pass = cb->current;
+		rec->pl = pl ? pl->id : ~0u;
+		rec->prim = prim;
+		rec->count = count;
+		rec->inst = instances;
+		rec->isz = index_size;
+		rec->lo = start;
+		rec->range = count;
+		for (int k = 0; k < 4; k++) {
+			rec->vp[k] = cb->viewport_set ? (float)cb->viewport[k] : -1.0f;
+			rec->sc[k] = cb->scissor[k];
+			const struct s8_binding *vb_ = &cb->stage[0].buffers[k], *fb_ = &cb->stage[1].buffers[k];
+			rec->vcpu[k] = vb_->set ? vb_->cpu : NULL;
+			rec->vlen[k] = vb_->set && vb_->cpu ? (uint32_t)MIN2(vb_->length, 256) : 0;
+			rec->fcpu[k] = fb_->set ? fb_->cpu : NULL;
+			rec->flen[k] = fb_->set && fb_->cpu ? (uint32_t)MIN2(fb_->length, 128) : 0;
+		}
+		rec->sc_set = cb->scissor_set;
+		rec->vh = s8_drec_hash(rec->vcpu, rec->vlen);
+		rec->fh = s8_drec_hash(rec->fcpu, rec->flen);
+		if (index_size && index_cpu != NULL)
+			rec->ic = index_cpu;
+	}
 	if (pl == NULL || pl->fs == NULL) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 	{
@@ -1710,7 +1839,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	if (pl->color != p->format && logged++ < 20)
 		s8_log("MTL draw: pipeline %u format %d on a format %d target", pl->id, pl->color, p->format);
 	if (p->jc.job_index + 4 >= UINT16_MAX) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 	struct s8_stage_state *vst = &cb->stage[0], *fst = &cb->stage[1];
@@ -1731,7 +1860,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	if (index_size) {
 		const uint8_t *ic = index_cpu;
 		if (ic == NULL) {
-			p->skipped++;
+			S8_SKIP;
 			return;
 		}
 		uint32_t lo = UINT32_MAX, hi = 0;
@@ -1742,10 +1871,14 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		}
 		min_index = lo;
 		vertex_range = hi - lo + 1;
+		if (rec != NULL) {
+			rec->lo = lo;
+			rec->range = vertex_range;
+		}
 		if (index_gpu == 0) {
 			struct s8_ptr ib = s8_alloc(&cb->arena, (uint64_t)count * index_size, 64);
 			if (!ib.cpu) {
-				p->skipped++;
+				S8_SKIP;
 				return;
 			}
 			memcpy(ib.cpu, ic, (size_t)count * index_size);
@@ -1764,7 +1897,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	for (int st = 0; st < 2; st++) {
 		sv[st] = s8_alloc(&cb->arena, S8_SV_SIZE, 16);
 		if (!sv[st].cpu) {
-			p->skipped++;
+			S8_SKIP;
 			return;
 		}
 		uint32_t w[S8_SV_SIZE / 4] = { 0 };
@@ -1793,7 +1926,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	vst->for_pipeline = fst->for_pipeline = pl;
 	uint64_t attribs = 0, attrib_bufs = 0;
 	if (s8_attributes(cb, pl, padded, instances, &attribs, &attrib_bufs) != 0 || !vs_ubos || !fs_ubos || !viewport) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 
@@ -1801,7 +1934,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	unsigned nvert = padded * instances;
 	struct s8_ptr vb = s8_alloc_descs(&cb->arena, S8_VARY_COUNT + 1, ATTRIBUTE_BUFFER);
 	if (!vb.cpu) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 	struct mali_attribute_buffer_packed *vbd = vb.cpu;
@@ -1812,7 +1945,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		if (size) {
 			m = s8_alloc(&cb->arena, size, 64);
 			if (!m.cpu) {
-				p->skipped++;
+				S8_SKIP;
 				return;
 			}
 		}
@@ -1821,8 +1954,13 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			cfg.size = size;
 			cfg.pointer = m.gpu;
 		}
-		if (i == S8_VARY_POSITION)
+		if (i == S8_VARY_POSITION) {
 			position = m.gpu;
+			if (rec != NULL) {
+				rec->pos = m.cpu;
+				rec->pos_stride = pl->link.stride[i];
+			}
+		}
 		if (i == S8_VARY_PSIZ)
 			psiz = m.gpu;
 	}
@@ -1833,7 +1971,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	struct s8_ptr rsd = s8_alloc(&cb->arena, pan_size(RENDERER_STATE) + S8_BLEND_RTS * pan_size(BLEND),
 	    pan_alignment(RENDERER_STATE));
 	if (!rsd.cpu) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 	memcpy(rsd.cpu, &pl->fs_rsd, pan_size(RENDERER_STATE));
@@ -1857,7 +1995,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	struct s8_ptr vj = s8_alloc_desc(&cb->arena, COMPUTE_JOB);
 	struct s8_ptr tj = s8_alloc_desc(&cb->arena, TILER_JOB);
 	if (!vj.cpu || !tj.cpu) {
-		p->skipped++;
+		S8_SKIP;
 		return;
 	}
 	memcpy(pan_section_ptr(vj.cpu, COMPUTE_JOB, INVOCATION), &invocation, pan_size(INVOCATION));
@@ -1876,32 +2014,6 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		cfg.uniform_buffers = vs_ubos;
 		cfg.textures = vs_tex;
 		cfg.samplers = vs_smp;
-	}
-
-	/*
-	 * Every draw of complex frames (10 passes or more: apps), to compare a
-	 * Settings frame whose 54-draw pass drew nothing with a good one (boot
-	 * diag5): pass, pipeline, primitive, counts, index range, the first two
-	 * vertex buffers (GPU address or arena copy, length, first 16 bytes),
-	 * viewport and scissor.
-	 */
-	{
-		static unsigned draw_logged;
-		if (cb->npasses >= 10 && draw_logged < 1200) {
-			draw_logged += 2;
-			struct s8_binding *b0 = &vst->buffers[0], *b1 = &vst->buffers[1];
-			uint32_t w0[4] = { 0 };
-			if (b0->set && b0->cpu && b0->length >= 16)
-				memcpy(w0, b0->cpu, 16);
-			s8_log("MTL draw p%d pl%u prim %u n %u i%u x%u idx %u %s r %u+%u vb0 %llx/%llu vb1 %llx/%llu", cb->current,
-			    pl->id, prim, count, instances, index_size, index_size ? (index_gpu ? 1 : 0) : 0,
-			    index_size ? "gpu" : "-", min_index, vertex_range, (unsigned long long)b0->gpu,
-			    (unsigned long long)b0->length, (unsigned long long)b1->gpu, (unsigned long long)b1->length);
-			s8_log("MTL draw  vp %.0f,%.0f %.0fx%.0f sc %d %u,%u %ux%u v0 %08x %08x %08x %08x",
-			    cb->viewport_set ? cb->viewport[0] : -1.0, cb->viewport_set ? cb->viewport[1] : -1.0,
-			    cb->viewport_set ? cb->viewport[2] : -1.0, cb->viewport_set ? cb->viewport[3] : -1.0, cb->scissor_set,
-			    cb->scissor[0], cb->scissor[1], cb->scissor[2], cb->scissor[3], w0[0], w0[1], w0[2], w0[3]);
-		}
 	}
 
 	/* Tiler job. */
