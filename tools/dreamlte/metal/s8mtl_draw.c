@@ -238,6 +238,7 @@ static struct {
 	unsigned core_id_range, threads_per_core;
 	uint32_t tiler_features;
 	bool no_spec;                   /* boot-arg s8spec=0: generic shaders only */
+	bool idx_gpu;                   /* boot-arg s8idxgpu=1: indices read in place */
 	bool raw_rt_ok;                 /* RAW render targets (RGBA16F) proven by the self-test */
 	bool selftesting;
 } s8g = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -425,6 +426,9 @@ int s8d_init(void)
 	s8g.no_spec = strstr(args, "s8spec=0") != NULL;
 	if (s8g.no_spec)
 		s8_log("MTL draw: specialised shaders off (s8spec=0)");
+	s8g.idx_gpu = strstr(args, "s8idxgpu=1") != NULL;
+	if (s8g.idx_gpu)
+		s8_log("MTL draw: indices read in the app buffer (s8idxgpu=1)");
 #endif
 	struct s8mali_info info = { 0 };
 	if (s8_fd() < 0 || ioctl(s8_fd(), S8MALI_INFO, &info) != 0 || !info.ready) {
@@ -1098,6 +1102,9 @@ struct s8_drec {
 	float vp[4];
 	unsigned sc[4];
 	bool sc_set;
+	uint64_t igpu;                  /* the app buffer GPU address of the indices */
+	uint32_t idx[6];
+	unsigned cull, winding;
 };
 
 struct s8d_cmdbuf {
@@ -1189,11 +1196,15 @@ void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
 	static unsigned lines;
 	if (cb == NULL)
 		return;
-	for (unsigned i = 0; i < cb->ndrec && lines < 7000; i++) {
+	for (unsigned i = 0; i < cb->ndrec && lines < 9000; i++) {
 		struct s8_drec *r = &cb->drec[i];
 		if (r->pass != idx)
 			continue;
-		lines += 2;
+		lines += r->isz ? 3 : 2;
+		if (r->isz)
+			s8_log("MTL di %u %d.%u: at %llx (+%u) cull %u wind %u: %u %u %u %u %u %u", app, idx, i,
+			    (unsigned long long)r->igpu, (unsigned)(r->igpu & 63), r->cull, r->winding, r->idx[0], r->idx[1],
+			    r->idx[2], r->idx[3], r->idx[4], r->idx[5]);
 		s8_log("MTL dr %u %d.%u pl%u p%u n%u i%u x%u r%u+%u/%u+%u sk%u %c%c vp%.0fx%.0f sc%d %u,%u %ux%u", app, idx, i,
 		    r->pl, r->prim, r->count, r->inst, r->isz, r->lo, r->range, r->lo2, r->range2, r->line,
 		    r->vch ? 'V' : '-', r->fch ? 'F' : '-', r->vp[2], r->vp[3], r->sc_set, r->sc[0], r->sc[1], r->sc[2],
@@ -1820,6 +1831,8 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			rec->flen[k] = fb_->set && fb_->cpu ? (uint32_t)MIN2(fb_->length, 128) : 0;
 		}
 		rec->sc_set = cb->scissor_set;
+		rec->cull = cb->cull;
+		rec->winding = cb->winding;
 		rec->vh = s8_drec_hash(rec->vcpu, rec->vlen);
 		rec->fh = s8_drec_hash(rec->fcpu, rec->flen);
 		if (index_size && index_cpu != NULL)
@@ -1875,6 +1888,21 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			rec->lo = lo;
 			rec->range = vertex_range;
 		}
+		if (rec != NULL) {
+			rec->igpu = index_gpu;
+			for (unsigned k = 0; k < 6 && k < count; k++)
+				rec->idx[k] = index_size == 2 ? ((const uint16_t *)ic)[k] : ((const uint32_t *)ic)[k];
+		}
+		/*
+		 * Boot drec: in Settings frames the cell quads came out whole, as
+		 * one triangle or not at all, with right positions for all four
+		 * vertices; only the indices differ per triangle, and the GPU read
+		 * them in the app buffer (at any offset) while the range came from
+		 * the CPU. Indices are now copied into the arena (64-byte aligned,
+		 * taken again at the commit) unless s8idxgpu=1.
+		 */
+		if (!s8g.idx_gpu)
+			index_gpu = 0;
 		if (index_gpu == 0) {
 			struct s8_ptr ib = s8_alloc(&cb->arena, (uint64_t)count * index_size, 64);
 			if (!ib.cpu) {
