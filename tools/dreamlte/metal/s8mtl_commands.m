@@ -82,9 +82,11 @@ S8_FORWARDING
 {
 	for (NSUInteger i = 0; i < count; i++) {
 		S8CommandBuffer *cb = buffers[i];
+		s8d_exec_lock();
 		uint64_t start = s8_now_ns();
 		[cb s8_execute];
 		uint64_t end = s8_now_ns();
+		s8d_exec_unlock();
 		[cb didScheduleWithStartTime:start endTime:start error:nil];
 		struct s8_completion *c = malloc(sizeof(*c));
 		c->queue = [self retain];

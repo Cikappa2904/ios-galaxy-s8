@@ -238,7 +238,7 @@ static struct {
 	unsigned core_id_range, threads_per_core;
 	uint32_t tiler_features;
 	bool no_spec;                   /* boot-arg s8spec=0: generic shaders only */
-	bool idx_gpu;                   /* boot-arg s8idxgpu=1: indices read in place */
+	bool idx_copy;                  /* boot-arg s8idxcopy=1: indices copied into the arena */
 	bool raw_rt_ok;                 /* RAW render targets (RGBA16F) proven by the self-test */
 	bool selftesting;
 } s8g = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -426,9 +426,9 @@ int s8d_init(void)
 	s8g.no_spec = strstr(args, "s8spec=0") != NULL;
 	if (s8g.no_spec)
 		s8_log("MTL draw: specialised shaders off (s8spec=0)");
-	s8g.idx_gpu = strstr(args, "s8idxgpu=1") != NULL;
-	if (s8g.idx_gpu)
-		s8_log("MTL draw: indices read in the app buffer (s8idxgpu=1)");
+	s8g.idx_copy = strstr(args, "s8idxcopy=1") != NULL;
+	if (s8g.idx_copy)
+		s8_log("MTL draw: indices copied into the arena (s8idxcopy=1)");
 #endif
 	struct s8mali_info info = { 0 };
 	if (s8_fd() < 0 || ioctl(s8_fd(), S8MALI_INFO, &info) != 0 || !info.ready) {
@@ -1132,8 +1132,11 @@ static void s8d_selftest(void);
 struct s8d_cmdbuf *s8d_cmdbuf_new(void)
 {
 	static int selftested;
-	if (!__atomic_exchange_n(&selftested, 1, __ATOMIC_ACQ_REL))
+	if (!__atomic_exchange_n(&selftested, 1, __ATOMIC_ACQ_REL)) {
+		s8d_exec_lock();        /* the self-test runs passes too */
 		s8d_selftest();
+		s8d_exec_unlock();
+	}
 	struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
 	if (cb != NULL)
 		cb->current = -1;
@@ -1189,6 +1192,39 @@ static struct s8_drec *s8_drec_new(struct s8d_cmdbuf *cb)
 	struct s8_drec *r = &cb->drec[cb->ndrec++];
 	memset(r, 0, sizeof(*r));
 	return r;
+}
+
+/*
+ * Command buffers ran unserialised: -submitCommandBuffers: runs them on
+ * the committing thread, and every pass of every command buffer of the
+ * process uses the one tiler heap (and thread storage). Two threads
+ * committing together interleave vertex/tiler and fragment chains, so one
+ * pass's tiler job rebuilds the heap under another pass's polygon lists
+ * before its fragment job: primitives lost per tile and triangle (boot
+ * drec/idx: Settings cell quads whole, half or missing). One lock now;
+ * contention is counted and logged with the threads involved.
+ */
+static pthread_mutex_t s8_exec_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void *s8_exec_owner;
+
+void s8d_exec_lock(void)
+{
+	static unsigned contended, logged;
+	void *self = (void *)pthread_self();
+	if (pthread_mutex_trylock(&s8_exec_mutex) != 0) {
+		void *owner = s8_exec_owner;
+		pthread_mutex_lock(&s8_exec_mutex);
+		contended++;
+		if (logged++ < 40 || contended % 100 == 0)
+			s8_log("MTL concurrent execute: thread %p waited for %p (%u times)", self, owner, contended);
+	}
+	s8_exec_owner = self;
+}
+
+void s8d_exec_unlock(void)
+{
+	s8_exec_owner = NULL;
+	pthread_mutex_unlock(&s8_exec_mutex);
 }
 
 void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
@@ -1893,15 +1929,9 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			for (unsigned k = 0; k < 6 && k < count; k++)
 				rec->idx[k] = index_size == 2 ? ((const uint16_t *)ic)[k] : ((const uint32_t *)ic)[k];
 		}
-		/*
-		 * Boot drec: in Settings frames the cell quads came out whole, as
-		 * one triangle or not at all, with right positions for all four
-		 * vertices; only the indices differ per triangle, and the GPU read
-		 * them in the app buffer (at any offset) while the range came from
-		 * the CPU. Indices are now copied into the arena (64-byte aligned,
-		 * taken again at the commit) unless s8idxgpu=1.
-		 */
-		if (!s8g.idx_gpu)
+		/* boot idx: copying the indices (all 0 1 2 2 3 0, cull none in
+		 * the Settings frames) did not help; kept as s8idxcopy=1 */
+		if (s8g.idx_copy)
 			index_gpu = 0;
 		if (index_gpu == 0) {
 			struct s8_ptr ib = s8_alloc(&cb->arena, (uint64_t)count * index_size, 64);

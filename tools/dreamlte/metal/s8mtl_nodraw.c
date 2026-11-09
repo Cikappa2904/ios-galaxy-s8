@@ -13,6 +13,8 @@ void s8d_pipeline_free(struct s8d_pipeline *p) { (void)p; }
 struct s8d_cmdbuf *s8d_cmdbuf_new(void) { return NULL; }
 void s8d_cmdbuf_free(struct s8d_cmdbuf *cb) { (void)cb; }
 void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *changed) { (void)cb; *copies = *changed = 0; }
+void s8d_exec_lock(void) {}
+void s8d_exec_unlock(void) {}
 void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx) { (void)cb; (void)app; (void)idx; }
 int s8d_pass_begin(struct s8d_cmdbuf *cb, const struct s8d_texture *t, unsigned load, const double c[4])
 {
