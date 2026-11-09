@@ -1017,6 +1017,25 @@ struct s8d_pipeline *s8d_pipeline_new(const struct s8d_pipeline_desc *d, unsigne
 	for (unsigned i = 0; i < S8D_MAX_ATTRIBS; i++)
 		if (p->attribs[i].format)
 			p->nattribs = i + 1;
+	/* what the vertex job feeds the fragment shader (boot lock: cells drawn
+	 * at the right positions came out whole, half or not at all) */
+	{
+		char t[100];
+		int n = 0;
+		for (unsigned i = 0; p->fs && i < p->fs->nvar && n < 80; i++)
+			if (p->fs->var[i].format)
+				n += snprintf(t + n, sizeof(t) - n, " %u:%u", p->fs->var[i].location, p->fs->var[i].format);
+		t[n] = 0;
+		s8_log("MTL link %u: stride %u/%u/%u, fs in%s", id, p->link.stride[0], p->link.stride[1],
+		    p->link.stride[2], n ? t : " -");
+		n = 0;
+		for (unsigned i = 0; p->vs && i < p->vs->nvar && n < 80; i++)
+			if (p->vs->var[i].format)
+				n += snprintf(t + n, sizeof(t) - n, " %u:%u", p->vs->var[i].location, p->vs->var[i].format);
+		t[n] = 0;
+		s8_log("MTL link %u: vs out%s; %u attribs, flags fs %x", id, n ? t : " -", p->nattribs,
+		    p->fs ? p->fs->fs_flags : 0);
+	}
 	pthread_mutex_unlock(&s8g.lock);
 	return p;
 fail:
@@ -1095,6 +1114,8 @@ struct s8_drec {
 	const void *ic;
 	const float *pos;
 	unsigned pos_stride;
+	const uint32_t *gen;            /* general varyings the vertex job wrote */
+	unsigned gen_stride;
 	uint64_t vh, fh;                /* hashes at encode */
 	bool vch, fch;                  /* changed by the commit */
 	const void *vcpu[4], *fcpu[4];
@@ -1232,7 +1253,7 @@ void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
 	static unsigned lines;
 	if (cb == NULL)
 		return;
-	for (unsigned i = 0; i < cb->ndrec && lines < 9000; i++) {
+	for (unsigned i = 0; i < cb->ndrec && lines < 14000; i++) {
 		struct s8_drec *r = &cb->drec[i];
 		if (r->pass != idx)
 			continue;
@@ -1254,6 +1275,41 @@ void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
 			s8_log("MTL dq %u %d.%u: %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g %.0f,%.0f,%.3g,%.3g", app,
 			    idx, i, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13],
 			    v[14], v[15]);
+		}
+		/* the data the stages were given: buffers 0..3 of each stage, length
+		 * and first 3 words (vertex data, uniforms such as the colour) */
+		for (int st = 0; st < 2; st++) {
+			char t[110];
+			int n = 0;
+			const void *const *cpu = st ? r->fcpu : r->vcpu;
+			const uint32_t *len = st ? r->flen : r->vlen;
+			for (unsigned b = 0; b < 4 && n < 90; b++) {
+				if (cpu[b] == NULL)
+					continue;
+				uint32_t w[3] = { 0 };
+				memcpy(w, cpu[b], MIN2(len[b], 12));
+				n += snprintf(t + n, sizeof(t) - n, " b%u/%u %x %x %x", b, len[b], w[0], w[1], w[2]);
+			}
+			t[MIN2(n, (int)sizeof(t) - 1)] = 0;
+			if (n) {
+				lines++;
+				s8_log("MTL d%c %u %d.%u:%s", st ? 0x66 : 0x76, app, idx, i, t);
+			}
+		}
+		/* the general varyings of vertices 0..3, raw (halves or floats) */
+		if (r->gen != NULL && !r->line && r->gen_stride) {
+			unsigned s = r->gen_stride / 4, n = MIN2(r->range, 4), nw = MIN2(s, 4);
+			for (unsigned k = 0; k + 1 < n + 1; k += 2) {
+				uint32_t w[8] = { 0 };
+				for (unsigned j = 0; j < nw; j++) {
+					w[j] = r->gen[k * s + j];
+					if (k + 1 < n)
+						w[4 + j] = r->gen[(k + 1) * s + j];
+				}
+				lines++;
+				s8_log("MTL dg %u %d.%u v%u: %08x %08x %08x %08x | %08x %08x %08x %08x (stride %u)", app, idx, i, k,
+				    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], r->gen_stride);
+			}
 		}
 	}
 }
@@ -2011,6 +2067,10 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			cfg.stride = pl->link.stride[i];
 			cfg.size = size;
 			cfg.pointer = m.gpu;
+		}
+		if (i == S8_VARY_GENERAL && rec != NULL) {
+			rec->gen = m.cpu;
+			rec->gen_stride = pl->link.stride[i];
 		}
 		if (i == S8_VARY_POSITION) {
 			position = m.gpu;
