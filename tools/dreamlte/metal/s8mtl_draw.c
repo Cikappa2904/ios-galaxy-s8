@@ -1274,19 +1274,20 @@ void s8d_exec_unlock(void)
  * whole or by triangle while blended text and icons of the same pass are
  * drawn). The mode changes every 10 s and holds for a command buffer:
  * bit 0 forward pixel kill off (draws and preload), bit 1 opaque blends
- * as fixed-function replace instead of OPAQUE mode. boot-arg s8ab=0: off.
+ * as fixed-function replace instead of OPAQUE mode. boot-arg s8ab=1: on
+ * (boot ab2: no mode helped, so off by default).
  */
 static int s8_ab_mode(void)
 {
 	static uint64_t t0;
 	static int off = -1;
 	if (off < 0) {
-		off = 0;
+		off = 1;
 #ifndef S8_TEST
 		char args[1024] = "";
 		size_t alen = sizeof(args) - 1;
-		if (sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0 && strstr(args, "s8ab=0") != NULL)
-			off = 1;
+		if (sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0 && strstr(args, "s8ab=1") != NULL)
+			off = 0;
 #endif
 	}
 	if (off || s8g.selftesting)
@@ -2279,7 +2280,21 @@ static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass
 {
 	static unsigned faults;
 	struct s8mali_submit s = { .jc = jc, .slot = slot, .timeout_ms = 2000 };
-	if (ioctl(s8_fd(), S8MALI_SUBMIT, &s) != 0 || s.result != 0) {
+	/*
+	 * Descriptors, indices, vertex data and the late copies are written
+	 * through write-combining mappings, and the kernel starts the job slot
+	 * with a plain register store (no DSB in s8gpu_user_submit, unlike
+	 * the display path): buffered writes could reach memory after the GPU
+	 * read them, so a pass ran with part of the arena's previous contents
+	 * (boot ab2: Settings cells lost at random, draw by draw and triangle
+	 * by triangle, in every A/B mode, frame 107 good and 106 bad with the
+	 * same draws). DSB SY (allowed at EL0) completes them first, and again
+	 * after the job so nothing of its output is read early.
+	 */
+	__asm__ volatile("dsb sy" ::: "memory");
+	int rc = ioctl(s8_fd(), S8MALI_SUBMIT, &s);
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (rc != 0 || s.result != 0) {
 		if (faults++ < 30) {
 			s8_log("MTL %s job chain failed: result %u js 0x%x irq 0x%x fault 0x%x at 0x%llx (%u draws)",
 			    what, s.result, s.js_status, s.irq_rawstat, s.as_fault,
