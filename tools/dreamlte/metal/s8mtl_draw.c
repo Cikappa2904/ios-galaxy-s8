@@ -2908,7 +2908,18 @@ static void s8d_selftest(void)
 		if (s8_mem_alloc(&srt, SW * SH * 4, 4096) == 0 && s8_mem_alloc(&ssmall, 96 * 96 * 4, 256) == 0 &&
 		    s8_mem_alloc(&swhite, 16 * 16 * 4, 256) == 0 && s8_mem_alloc(&svb, NQ * 64, 256) == 0 &&
 		    s8_mem_alloc(&sib, 64, 64) == 0)
-			ps = s8d_pipeline_new(&d, 9020);
+		{
+			/* vertex data in buffer 1: @test_vs scales the position by
+			 * constant buffer 0's first float (boot stress2: with the
+			 * vertices in buffer 0 that was -0.917, every quad was drawn
+			 * mirrored and shrunk, and the losses were the test's own) */
+			struct s8d_pipeline_desc ds = d;
+			ds.attribs[0] = (struct s8d_vertex_attrib){ 29, 0, 1 };
+			ds.attribs[1] = (struct s8d_vertex_attrib){ 29, 8, 1 };
+			ds.layouts[0] = (struct s8d_vertex_layout){ 0, 0, 0 };
+			ds.layouts[1] = (struct s8d_vertex_layout){ 16, 1, 1 };
+			ps = s8d_pipeline_new(&ds, 9020);
+		}
 		if (ps != NULL) {
 			for (unsigned k = 0; k < 16 * 16; k++)
 				((volatile uint32_t *)swhite.cpu)[k] = 0xffffffffu;
@@ -2963,10 +2974,10 @@ static void s8d_selftest(void)
 						for (unsigned k = 0; k < nq && q < nqv; k++, q++) {
 							s8d_set_pipeline(cb, ps);
 							if (var == 4)
-								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu, svb.cpu, NQ * 64);
+								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu, svb.cpu, NQ * 64);
 							else
-								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
-							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
+								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
+							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
 							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
 							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
 							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
@@ -2982,8 +2993,8 @@ static void s8d_selftest(void)
 							pidx[np++] = s8d_pass_begin(cb, &small, 2, black);
 							s8d_set_viewport(cb, 0, 0, 96, 96, 0, 1);
 							s8d_set_pipeline(cb, ps);
-							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu, svb.cpu, 64);
-							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
+							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu, svb.cpu, 64);
+							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
 							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
 							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
 							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
