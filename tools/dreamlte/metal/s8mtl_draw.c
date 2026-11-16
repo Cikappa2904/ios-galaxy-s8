@@ -2895,7 +2895,7 @@ static void s8d_selftest(void)
 	 * preload).
 	 */
 	{
-		enum { SW = 1440, SH = 2960, NQ = 120, PASSES = 6, ITER = 12 };
+		enum { SW = 1440, SH = 2960, NQ = 120, PASSES = 6, ITER = 3 };
 		s8_mem srt, ssmall, swhite, svb, sib;
 		memset(&srt, 0, sizeof(srt));
 		memset(&ssmall, 0, sizeof(ssmall));
@@ -2921,12 +2921,30 @@ static void s8d_selftest(void)
 				float v[16] = { nx0, ny0, 0, 0, nx1, ny0, 1, 0, nx1, ny1, 1, 1, nx0, ny1, 0, 1 };
 				memcpy((uint8_t *)svb.cpu + q * 64, v, sizeof(v));
 			}
-			struct s8d_texture target = { srt.gpu, SW, SH, SW * 4, 80 };
 			struct s8d_texture small = { ssmall.gpu, 96, 96, 96 * 4, 80 };
 			struct s8d_texture white = { swhite.gpu, 16, 16, 64, 80 };
 			struct s8d_sampler smp = { .normalized = 1 };
 			double grey[4] = { 0.95, 0.95, 0.97, 1 }, black[4] = { 0, 0, 0, 1 };
-			for (unsigned var = 0; var < 3; var++) {
+			/*
+			 * boot stress: every variant lost 100 of 240 triangles per run,
+			 * the same ones each run (234-239 in the first), even one
+			 * cleared pass without preload. Narrowing it down:
+			 *  0 multi-pass with preload and small passes (as before)
+			 *  2 one cleared pass, indexed, buffer offset per draw
+			 *  3 one pass, triangle strips of 4 (as the 64x64 self-test that
+			 *    works), buffer offset per draw
+			 *  4 one pass, strips, buffer bound once, vertexStart 4q
+			 *  5 one pass, indexed, only the first 8 quads
+			 *  6 one pass, indexed, a 1440x1440 target (first 58 quads)
+			 * Variants 2 and 3 also print their draws (MTL dr/dq 902/903)
+			 * and the picture (MTL sp: rows every 8 px, columns every 32:
+			 * W white, . grey, 0 untouched, ? other).
+			 */
+			static const unsigned vars[] = { 0, 2, 3, 4, 5, 6 };
+			for (unsigned vi = 0; vi < sizeof(vars) / sizeof(vars[0]); vi++) {
+				unsigned var = vars[vi];
+				unsigned th = var == 6 ? 1440 : SH, nqv = var == 5 ? 8 : var == 6 ? 58 : NQ;
+				struct s8d_texture tgt = { srt.gpu, SW, th, SW * 4, 80 };
 				unsigned tot_missing = 0, runs_bad = 0, minm = ~0u, maxm = 0;
 				for (unsigned it = 0; it < ITER; it++) {
 					memset(srt.cpu, 0, SW * SH * 4);
@@ -2936,20 +2954,28 @@ static void s8d_selftest(void)
 					cb->current = -1;
 					int pidx[2 * PASSES + 2];
 					unsigned np = 0, q = 0;
-					unsigned npasses = var == 2 ? 1 : PASSES + 1;
+					unsigned npasses = var != 0 ? 1 : PASSES + 1;
 					for (unsigned ps_i = 0; ps_i < npasses; ps_i++) {
 						bool first = ps_i == 0;
-						pidx[np++] = s8d_pass_begin(cb, &target, first ? 2 : 1, grey);
-						s8d_set_viewport(cb, 0, 0, SW, SH, 0, 1);
-						unsigned nq = var == 2 ? NQ : first ? 0 : NQ / PASSES;
-						for (unsigned k = 0; k < nq && q < NQ; k++, q++) {
+						pidx[np++] = s8d_pass_begin(cb, &tgt, first ? 2 : 1, grey);
+						s8d_set_viewport(cb, 0, 0, SW, th, 0, 1);
+						unsigned nq = var != 0 ? nqv : first ? 0 : NQ / PASSES;
+						for (unsigned k = 0; k < nq && q < nqv; k++, q++) {
 							s8d_set_pipeline(cb, ps);
-							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
+							if (var == 4)
+								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu, svb.cpu, NQ * 64);
+							else
+								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
 							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
 							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
 							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
 							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
-							s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
+							if (var == 3)
+								s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
+							else if (var == 4)
+								s8d_draw(cb, 4, 4 * q, 4, 1, 0, 0, NULL);
+							else
+								s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
 						}
 						s8d_pass_end(cb);
 						if (var == 0 && ps_i + 1 < npasses) {
@@ -2968,7 +2994,23 @@ static void s8d_selftest(void)
 					int fail = 0;
 					for (unsigned k = 0; k < np; k++)
 						fail |= pidx[k] < 0 || s8d_pass_execute(cb, pidx[k]) != 0;
+					if (it == 1 && (var == 2 || var == 3))
+						s8d_draw_dump(cb, 900 + var, pidx[0]);
 					s8d_cmdbuf_free(cb);
+					if (it == 1 && (var == 2 || var == 3)) {
+						volatile uint32_t *pp = srt.cpu;
+						for (unsigned yy = 4; yy < 1000; yy += 8) {
+							char row[50];
+							unsigned n = 0;
+							for (unsigned xx = 16; xx < SW && n < 46; xx += 32) {
+								uint32_t v = pp[yy * SW + xx];
+								row[n++] = v == 0xffffffffu ? 0x57 : v == 0 ? 0x30 : (v & 0xffffff) == 0xf2f2f7 ||
+								    (v & 0xffffff) == 0xf7f2f2 ? 0x2e : 0x3f;
+							}
+							row[n] = 0;
+							s8_log("MTL sp %u %4u: %s", var, yy, row);
+						}
+					}
 					/* centroids of both triangles of every quad, and the
 					 * gap between quads (must stay grey) */
 					volatile uint32_t *px = srt.cpu;
@@ -2976,7 +3018,7 @@ static void s8d_selftest(void)
 					char where[64];
 					int wn = 0;
 					where[0] = 0;
-					for (unsigned qq = 0; qq < NQ; qq++) {
+					for (unsigned qq = 0; qq < nqv; qq++) {
 						unsigned y0 = 8 + 24 * qq;
 						uint32_t ur = px[(y0 + 5) * SW + 60 + 880], ll = px[(y0 + 11) * SW + 60 + 440];
 						uint32_t gap = px[(y0 + 20) * SW + 720];
@@ -2992,7 +3034,7 @@ static void s8d_selftest(void)
 					maxm = MAX2(maxm, missing);
 					if (missing || bad_bg || fail || it == 0)
 						s8_log("MTL stress v%u run %u: %u of %u triangles missing, %u bad gaps%s, quads%s", var, it,
-						    missing, 2 * NQ, bad_bg, fail ? ", a pass failed" : "", where);
+						    missing, 2 * nqv, bad_bg, fail ? ", a pass failed" : "", where);
 				}
 				s8_log("MTL stress v%u: %u of %u runs lost triangles, %u lost in all (min %u max %u per run)", var,
 				    runs_bad, (unsigned)ITER, tot_missing, minm, maxm);
