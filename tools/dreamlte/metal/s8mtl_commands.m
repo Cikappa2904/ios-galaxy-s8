@@ -399,7 +399,7 @@ void s8_shadow_refresh(void);
 	if (_npasses >= 12 && app_n < 10 && s8_now_ns() >= app_next) {
 		app = 100 + ++app_n;
 		app_next = s8_now_ns() + 10000000000ULL;
-		s8_log("MTL app frame %u: %u passes", app, _npasses);
+		s8_log("MTL app frame %u: %u passes, A/B mode %d", app, _npasses, s8d_cmdbuf_mode(_draw));
 	}
 	for (unsigned i = 0; i < _npasses; i++) {
 		struct s8_pass *p = &_passes[i];

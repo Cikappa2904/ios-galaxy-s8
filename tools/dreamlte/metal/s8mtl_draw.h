@@ -88,6 +88,8 @@ void s8d_cmdbuf_free(struct s8d_cmdbuf *cb);
 void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *changed);
 /* One command buffer runs on the GPU at a time (one tiler heap). */
 void s8d_exec_lock(void);
+/* A/B test mode the command buffer was encoded with (-1: no draws). */
+int s8d_cmdbuf_mode(struct s8d_cmdbuf *cb);
 void s8d_exec_unlock(void);
 /* The draws of pass idx as encoded, after it ran (snapshot frame app). */
 void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx);

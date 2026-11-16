@@ -1163,6 +1163,7 @@ struct s8d_cmdbuf {
 	unsigned cull, winding;
 	float blend_color[4];
 	uint64_t vp_desc;               /* VIEWPORT for the current state, 0: rebuild */
+	int mode;                       /* A/B test mode, -1 until the first draw */
 };
 
 static void s8d_selftest(void);
@@ -1176,8 +1177,10 @@ struct s8d_cmdbuf *s8d_cmdbuf_new(void)
 		s8d_exec_unlock();
 	}
 	struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
-	if (cb != NULL)
+	if (cb != NULL) {
 		cb->current = -1;
+		cb->mode = -1;
+	}
 	return cb;
 }
 
@@ -1263,6 +1266,40 @@ void s8d_exec_unlock(void)
 {
 	s8_exec_owner = NULL;
 	pthread_mutex_unlock(&s8_exec_mutex);
+}
+
+/*
+ * A/B test of what only opaque draws differ in (boot heap: the tiler heap
+ * peaked at 1 MiB, not the cause; Settings' opaque white cells are lost
+ * whole or by triangle while blended text and icons of the same pass are
+ * drawn). The mode changes every 10 s and holds for a command buffer:
+ * bit 0 forward pixel kill off (draws and preload), bit 1 opaque blends
+ * as fixed-function replace instead of OPAQUE mode. boot-arg s8ab=0: off.
+ */
+static int s8_ab_mode(void)
+{
+	static uint64_t t0;
+	static int off = -1;
+	if (off < 0) {
+		off = 0;
+#ifndef S8_TEST
+		char args[1024] = "";
+		size_t alen = sizeof(args) - 1;
+		if (sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0 && strstr(args, "s8ab=0") != NULL)
+			off = 1;
+#endif
+	}
+	if (off || s8g.selftesting)
+		return 0;
+	uint64_t now = s8_now_ns();
+	if (t0 == 0)
+		t0 = now;
+	return (int)(((now - t0) / 10000000000ULL) % 4);
+}
+
+int s8d_cmdbuf_mode(struct s8d_cmdbuf *cb)
+{
+	return cb ? cb->mode : -1;
 }
 
 void s8d_draw_dump(struct s8d_cmdbuf *cb, unsigned app, int idx)
@@ -2110,8 +2147,29 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		return;
 	}
 	memcpy(rsd.cpu, &pl->fs_rsd, pan_size(RENDERER_STATE));
+	if (cb->mode < 0)
+		cb->mode = s8_ab_mode();
+	if (cb->mode & 1) {
+		pan_unpack((struct mali_renderer_state_packed *)rsd.cpu, RENDERER_STATE, r0);
+		pan_pack((struct mali_renderer_state_packed *)rsd.cpu, RENDERER_STATE, cfg) {
+			cfg = r0;
+			cfg.properties.allow_forward_pixel_to_kill = false;
+			cfg.properties.allow_forward_pixel_to_be_killed = false;
+		}
+	}
 	struct mali_blend_packed *bl = (void *)((uint8_t *)rsd.cpu + pan_size(RENDERER_STATE));
 	memcpy(bl, &pl->blend, pan_size(BLEND));
+	if (cb->mode & 2) {
+		pan_unpack(bl, BLEND, b0);
+		if (b0.internal.mode == MALI_BLEND_MODE_OPAQUE) {
+			pan_pack(bl, BLEND, cfg) {
+				cfg = b0;
+				cfg.internal.mode = MALI_BLEND_MODE_FIXED_FUNCTION;
+				cfg.internal.fixed_function.alpha_zero_nop = false;
+				cfg.internal.fixed_function.alpha_one_store = false;
+			}
+		}
+	}
 	s8_blend_off_rts(bl);
 	if (pl->blend_uses_constant) {
 		float c = pl->constant_mask ? cb->blend_color[ffs(pl->constant_mask) - 1] : 0;
@@ -2385,8 +2443,8 @@ static int s8_preload(struct s8d_cmdbuf *cb, struct s8_pass *p)
 		cfg.stencil_back = cfg.stencil_front;
 		cfg.properties.zs_update_operation = MALI_PIXEL_KILL_FORCE_EARLY;
 		cfg.properties.pixel_kill_operation = MALI_PIXEL_KILL_FORCE_EARLY;
-		cfg.properties.allow_forward_pixel_to_kill = true;
-		cfg.properties.allow_forward_pixel_to_be_killed = true;
+		cfg.properties.allow_forward_pixel_to_kill = !(cb->mode > 0 && (cb->mode & 1));
+		cfg.properties.allow_forward_pixel_to_be_killed = !(cb->mode > 0 && (cb->mode & 1));
 	}
 	pan_pack((struct mali_blend_packed *)((uint8_t *)rsd.cpu + pan_size(RENDERER_STATE)), BLEND, cfg) {
 		cfg.round_to_fb_precision = true;
