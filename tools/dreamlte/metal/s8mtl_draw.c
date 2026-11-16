@@ -245,6 +245,7 @@ static struct {
 	bool idx_copy;                  /* boot-arg s8idxcopy=1: indices copied into the arena */
 	bool raw_rt_ok;                 /* RAW render targets (RGBA16F) proven by the self-test */
 	bool selftesting;
+	bool stress_heapclear;          /* stress test: zero the tiler heap's first MiB per pass */
 	uint32_t heap_size;             /* tiler heap bytes */
 	unsigned heap_peak_mb;          /* highest canary the tiler overwrote */
 } s8g = { .lock = PTHREAD_MUTEX_INITIALIZER };
@@ -2600,6 +2601,8 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 	 * one overwritten tells how much of it the tiler used */
 	volatile uint32_t *hc = (volatile uint32_t *)s8g.tiler_heap.cpu;
 	unsigned heap_mb = S8_TILER_HEAP >> 20;
+	if (s8g.stress_heapclear && p->draws && hc != NULL)
+		memset((void *)hc, 0, 1u << 20);
 	if (p->draws && hc != NULL)
 		for (unsigned k = 1; k < heap_mb; k++)
 			hc[(k << 20) / 4] = 0x5838c0deu ^ k;
@@ -2951,10 +2954,26 @@ static void s8d_selftest(void)
 			 * and the picture (MTL sp: rows every 8 px, columns every 32:
 			 * W white, . grey, 0 untouched, ? other).
 			 */
-			static const unsigned vars[] = { 0, 2, 3, 4, 5, 6 };
+			/*
+			 * boot stress3 (valid geometry): strips always right; indexed
+			 * draws lost nearly all triangles in their first run at
+			 * 1440x2960 and none after, and on a 1440x1440 target 80 of 116
+			 * in every run, in bands. Same input, result depending on what
+			 * ran before: memory or state the GPU reads but the driver does
+			 * not set. Order: 6 1440x1440 indexed, 7 1440x1440 strips, 6
+			 * again, 2 1440x2960 indexed, 9 = 2 with the tiler heap's
+			 * first MiB zeroed before each pass, 10 = 6 with that, 11 = 6
+			 * with the indices copied into the arena, 2 again. The first
+			 * failing run of each prints its picture (MTL sp).
+			 */
+			static const unsigned vars[] = { 6, 7, 6, 2, 9, 10, 11, 2 };
 			for (unsigned vi = 0; vi < sizeof(vars) / sizeof(vars[0]); vi++) {
 				unsigned var = vars[vi];
-				unsigned th = var == 6 ? 1440 : SH, nqv = var == 5 ? 8 : var == 6 ? 58 : NQ;
+				bool small_t = var == 6 || var == 7 || var == 10 || var == 11;
+				unsigned th = small_t ? 1440 : SH, nqv = var == 5 ? 8 : small_t ? 58 : NQ;
+				bool pic_done = false, saved_copy = s8g.idx_copy;
+				s8g.stress_heapclear = var == 9 || var == 10;
+				s8g.idx_copy = var == 11 ? true : saved_copy;
 				struct s8d_texture tgt = { srt.gpu, SW, th, SW * 4, 80 };
 				unsigned tot_missing = 0, runs_bad = 0, minm = ~0u, maxm = 0;
 				for (unsigned it = 0; it < ITER; it++) {
@@ -2981,7 +3000,7 @@ static void s8d_selftest(void)
 							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
 							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
 							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
-							if (var == 3)
+							if (var == 3 || var == 7)
 								s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
 							else if (var == 4)
 								s8d_draw(cb, 4, 4 * q, 4, 1, 0, 0, NULL);
@@ -3005,23 +3024,7 @@ static void s8d_selftest(void)
 					int fail = 0;
 					for (unsigned k = 0; k < np; k++)
 						fail |= pidx[k] < 0 || s8d_pass_execute(cb, pidx[k]) != 0;
-					if (it == 1 && (var == 2 || var == 3))
-						s8d_draw_dump(cb, 900 + var, pidx[0]);
 					s8d_cmdbuf_free(cb);
-					if (it == 1 && (var == 2 || var == 3)) {
-						volatile uint32_t *pp = srt.cpu;
-						for (unsigned yy = 4; yy < 1000; yy += 8) {
-							char row[50];
-							unsigned n = 0;
-							for (unsigned xx = 16; xx < SW && n < 46; xx += 32) {
-								uint32_t v = pp[yy * SW + xx];
-								row[n++] = v == 0xffffffffu ? 0x57 : v == 0 ? 0x30 : (v & 0xffffff) == 0xf2f2f7 ||
-								    (v & 0xffffff) == 0xf7f2f2 ? 0x2e : 0x3f;
-							}
-							row[n] = 0;
-							s8_log("MTL sp %u %4u: %s", var, yy, row);
-						}
-					}
 					/* centroids of both triangles of every quad, and the
 					 * gap between quads (must stay grey) */
 					volatile uint32_t *px = srt.cpu;
@@ -3039,6 +3042,21 @@ static void s8d_selftest(void)
 							wn += snprintf(where + wn, sizeof(where) - wn, " %u%s", qq,
 							    ur != 0xffffffffu && ll != 0xffffffffu ? "" : ur != 0xffffffffu ? "u" : "l");
 					}
+					if (missing && !pic_done) {
+						pic_done = true;
+						volatile uint32_t *pp = srt.cpu;
+						for (unsigned yy = 4; yy < MIN2(th, 1440u); yy += 8) {
+							char row[50];
+							unsigned n = 0;
+							for (unsigned xx = 16; xx < SW && n < 46; xx += 32) {
+								uint32_t v = pp[yy * SW + xx];
+								row[n++] = v == 0xffffffffu ? 0x57 : v == 0 ? 0x30 : (v & 0xffffff) == 0xf2f2f7 ||
+								    (v & 0xffffff) == 0xf7f2f2 ? 0x2e : 0x3f;
+							}
+							row[n] = 0;
+							s8_log("MTL sp %u.%u %4u: %s", vi, it, yy, row);
+						}
+					}
 					tot_missing += missing;
 					runs_bad += missing != 0;
 					minm = MIN2(minm, missing);
@@ -3049,6 +3067,8 @@ static void s8d_selftest(void)
 				}
 				s8_log("MTL stress v%u: %u of %u runs lost triangles, %u lost in all (min %u max %u per run)", var,
 				    runs_bad, (unsigned)ITER, tot_missing, minm, maxm);
+				s8g.stress_heapclear = false;
+				s8g.idx_copy = saved_copy;
 			}
 		} else {
 			s8_log("MTL stress: no memory or pipeline");
