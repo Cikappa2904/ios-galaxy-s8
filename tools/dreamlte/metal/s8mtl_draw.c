@@ -2880,6 +2880,133 @@ static void s8d_selftest(void)
 		s8d_pipeline_free(p16);
 		s8_mem_free(&rt16);
 	}
+
+	/*
+	 * Stress test with fixed input (boot dsb: Settings' white cells are
+	 * lost at random, whole or by triangle, with right geometry and state;
+	 * ten boots of guesses did not find why). A Settings-like frame:
+	 * 1440x2960, a cleared grey pass then full-screen passes that load it
+	 * (preload) with 20 white opaque indexed quads each, the vertex buffer
+	 * bound at a new offset per draw, and a small 96x96 pass in between.
+	 * Every triangle's centroid is checked afterwards, the frame repeated:
+	 * with identical input any loss, or a count that varies between runs,
+	 * is the GPU/timing, not CoreAnimation. Variants: 0 as described, 1
+	 * without the small passes, 2 everything in one cleared pass (no
+	 * preload).
+	 */
+	{
+		enum { SW = 1440, SH = 2960, NQ = 120, PASSES = 6, ITER = 12 };
+		s8_mem srt, ssmall, swhite, svb, sib;
+		memset(&srt, 0, sizeof(srt));
+		memset(&ssmall, 0, sizeof(ssmall));
+		memset(&swhite, 0, sizeof(swhite));
+		memset(&svb, 0, sizeof(svb));
+		memset(&sib, 0, sizeof(sib));
+		d.fs_name = "@test_fs";
+		d.color_format = 80;
+		struct s8d_pipeline *ps = NULL;
+		if (s8_mem_alloc(&srt, SW * SH * 4, 4096) == 0 && s8_mem_alloc(&ssmall, 96 * 96 * 4, 256) == 0 &&
+		    s8_mem_alloc(&swhite, 16 * 16 * 4, 256) == 0 && s8_mem_alloc(&svb, NQ * 64, 256) == 0 &&
+		    s8_mem_alloc(&sib, 64, 64) == 0)
+			ps = s8d_pipeline_new(&d, 9020);
+		if (ps != NULL) {
+			for (unsigned k = 0; k < 16 * 16; k++)
+				((volatile uint32_t *)swhite.cpu)[k] = 0xffffffffu;
+			static const uint16_t idx[6] = { 0, 1, 2, 2, 3, 0 };
+			memcpy(sib.cpu, idx, sizeof(idx));
+			/* quad q: 1320x16 at x 60, y 8 + 24 q (window), TL TR BR BL in NDC */
+			for (unsigned q = 0; q < NQ; q++) {
+				float x0 = 60, x1 = 1380, y0 = 8 + 24.0f * q, y1 = y0 + 16;
+				float nx0 = x0 / SW * 2 - 1, nx1 = x1 / SW * 2 - 1, ny0 = 1 - y0 / SH * 2, ny1 = 1 - y1 / SH * 2;
+				float v[16] = { nx0, ny0, 0, 0, nx1, ny0, 1, 0, nx1, ny1, 1, 1, nx0, ny1, 0, 1 };
+				memcpy((uint8_t *)svb.cpu + q * 64, v, sizeof(v));
+			}
+			struct s8d_texture target = { srt.gpu, SW, SH, SW * 4, 80 };
+			struct s8d_texture small = { ssmall.gpu, 96, 96, 96 * 4, 80 };
+			struct s8d_texture white = { swhite.gpu, 16, 16, 64, 80 };
+			struct s8d_sampler smp = { .normalized = 1 };
+			double grey[4] = { 0.95, 0.95, 0.97, 1 }, black[4] = { 0, 0, 0, 1 };
+			for (unsigned var = 0; var < 3; var++) {
+				unsigned tot_missing = 0, runs_bad = 0, minm = ~0u, maxm = 0;
+				for (unsigned it = 0; it < ITER; it++) {
+					memset(srt.cpu, 0, SW * SH * 4);
+					struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
+					if (cb == NULL)
+						break;
+					cb->current = -1;
+					int pidx[2 * PASSES + 2];
+					unsigned np = 0, q = 0;
+					unsigned npasses = var == 2 ? 1 : PASSES + 1;
+					for (unsigned ps_i = 0; ps_i < npasses; ps_i++) {
+						bool first = ps_i == 0;
+						pidx[np++] = s8d_pass_begin(cb, &target, first ? 2 : 1, grey);
+						s8d_set_viewport(cb, 0, 0, SW, SH, 0, 1);
+						unsigned nq = var == 2 ? NQ : first ? 0 : NQ / PASSES;
+						for (unsigned k = 0; k < nq && q < NQ; k++, q++) {
+							s8d_set_pipeline(cb, ps);
+							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
+							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
+							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
+							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
+							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+							s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
+						}
+						s8d_pass_end(cb);
+						if (var == 0 && ps_i + 1 < npasses) {
+							pidx[np++] = s8d_pass_begin(cb, &small, 2, black);
+							s8d_set_viewport(cb, 0, 0, 96, 96, 0, 1);
+							s8d_set_pipeline(cb, ps);
+							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, svb.gpu, svb.cpu, 64);
+							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
+							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
+							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
+							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+							s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
+							s8d_pass_end(cb);
+						}
+					}
+					int fail = 0;
+					for (unsigned k = 0; k < np; k++)
+						fail |= pidx[k] < 0 || s8d_pass_execute(cb, pidx[k]) != 0;
+					s8d_cmdbuf_free(cb);
+					/* centroids of both triangles of every quad, and the
+					 * gap between quads (must stay grey) */
+					volatile uint32_t *px = srt.cpu;
+					unsigned missing = 0, bad_bg = 0;
+					char where[64];
+					int wn = 0;
+					where[0] = 0;
+					for (unsigned qq = 0; qq < NQ; qq++) {
+						unsigned y0 = 8 + 24 * qq;
+						uint32_t ur = px[(y0 + 5) * SW + 60 + 880], ll = px[(y0 + 11) * SW + 60 + 440];
+						uint32_t gap = px[(y0 + 20) * SW + 720];
+						missing += (ur != 0xffffffffu) + (ll != 0xffffffffu);
+						bad_bg += gap == 0xffffffffu || gap == 0;
+						if ((ur != 0xffffffffu || ll != 0xffffffffu) && wn < 50)
+							wn += snprintf(where + wn, sizeof(where) - wn, " %u%s", qq,
+							    ur != 0xffffffffu && ll != 0xffffffffu ? "" : ur != 0xffffffffu ? "u" : "l");
+					}
+					tot_missing += missing;
+					runs_bad += missing != 0;
+					minm = MIN2(minm, missing);
+					maxm = MAX2(maxm, missing);
+					if (missing || bad_bg || fail || it == 0)
+						s8_log("MTL stress v%u run %u: %u of %u triangles missing, %u bad gaps%s, quads%s", var, it,
+						    missing, 2 * NQ, bad_bg, fail ? ", a pass failed" : "", where);
+				}
+				s8_log("MTL stress v%u: %u of %u runs lost triangles, %u lost in all (min %u max %u per run)", var,
+				    runs_bad, (unsigned)ITER, tot_missing, minm, maxm);
+			}
+		} else {
+			s8_log("MTL stress: no memory or pipeline");
+		}
+		s8d_pipeline_free(ps);
+		s8_mem_free(&srt);
+		s8_mem_free(&ssmall);
+		s8_mem_free(&swhite);
+		s8_mem_free(&svb);
+		s8_mem_free(&sib);
+	}
 out:
 	s8_mem_free(&rt);
 	s8_mem_free(&tex);
