@@ -65,7 +65,11 @@
 #define S8_SV_SIZE      (128 + 32 * 8)
 
 #define S8_CACHE_PATH   "/System/Library/Extensions/S8MaliMetal.bundle/quartzcore.s8sc"
-#define S8_TILER_HEAP   (32u << 20)
+/* Tiler heap: 32 MiB was too small for CoreAnimation's frames (boot coh:
+ * Settings cells whole, half or missing with right geometry; panfrost uses
+ * 128 MiB on the same GPU, budgeting the bins against all of it).
+ * backboardd gets 128 MiB, other processes 32; boot-arg s8heap=MiB. */
+#define S8_TILER_HEAP   (s8g.heap_size)
 #define S8_TILE_SIZE    (16 * 16)
 #define S8_CHUNK        (1u << 20)
 
@@ -241,6 +245,8 @@ static struct {
 	bool idx_copy;                  /* boot-arg s8idxcopy=1: indices copied into the arena */
 	bool raw_rt_ok;                 /* RAW render targets (RGBA16F) proven by the self-test */
 	bool selftesting;
+	uint32_t heap_size;             /* tiler heap bytes */
+	unsigned heap_peak_mb;          /* highest canary the tiler overwrote */
 } s8g = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 static uint32_t rd32(const uint8_t *p)
@@ -429,6 +435,17 @@ int s8d_init(void)
 	s8g.idx_copy = strstr(args, "s8idxcopy=1") != NULL;
 	if (s8g.idx_copy)
 		s8_log("MTL draw: indices copied into the arena (s8idxcopy=1)");
+	{
+		const char *getprogname(void);
+		const char *pn = getprogname();
+		unsigned mb = pn != NULL && strcmp(pn, "backboardd") == 0 ? 128 : 32;
+		const char *h = strstr(args, "s8heap=");
+		if (h != NULL && atoi(h + 7) >= 8 && atoi(h + 7) <= 256)
+			mb = atoi(h + 7);
+		s8g.heap_size = mb << 20;
+	}
+#else
+	s8g.heap_size = 32u << 20;
 #endif
 	struct s8mali_info info = { 0 };
 	if (s8_fd() < 0 || ioctl(s8_fd(), S8MALI_INFO, &info) != 0 || !info.ready) {
@@ -2445,7 +2462,7 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 		unsigned max_levels = (s8g.tiler_features >> 8) & 0xf;
 		pan_pack((struct mali_tiler_context_packed *)p->tiler_ctx.cpu, TILER_CONTEXT, cfg) {
 			cfg.hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(w, h, max_levels ? max_levels : 8,
-			    S8_TILE_SIZE, S8_TILER_HEAP / 2);
+			    S8_TILE_SIZE, S8_TILER_HEAP);
 			cfg.fb_width = w;
 			cfg.fb_height = h;
 			cfg.heap = p->tiler_heap.gpu;
@@ -2506,6 +2523,13 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 		cfg.framebuffer = p->fbd.gpu | 1;     /* MFBD, one RT, no ZS/CRC extension */
 	}
 
+	/* canaries at every MiB of the tiler heap: after the pass, the highest
+	 * one overwritten tells how much of it the tiler used */
+	volatile uint32_t *hc = (volatile uint32_t *)s8g.tiler_heap.cpu;
+	unsigned heap_mb = S8_TILER_HEAP >> 20;
+	if (p->draws && hc != NULL)
+		for (unsigned k = 1; k < heap_mb; k++)
+			hc[(k << 20) / 4] = 0x5838c0deu ^ k;
 	if (p->draws && s8_submit(p->jc.first_job, 1, "vertex/tiler", p->draws, p->jobs, p->njobs) != 0) {
 		s8_log_layout(p);
 		const volatile uint32_t *h = p->njobs ? p->jobs[0].cpu : NULL;
@@ -2520,6 +2544,22 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 		return -1;
 	}
 	uint64_t t2 = s8_now_ns();
+	if (p->draws && hc != NULL) {
+		unsigned used = 1;
+		for (unsigned k = heap_mb - 1; k >= 1; k--)
+			if (hc[(k << 20) / 4] != (0x5838c0deu ^ k)) {
+				used = k + 1;
+				break;
+			}
+		static unsigned heap_logged;
+		if (used > s8g.heap_peak_mb || (used + 1 >= heap_mb && heap_logged < 200)) {
+			if (used > s8g.heap_peak_mb)
+				s8g.heap_peak_mb = used;
+			if (heap_logged++ < 200)
+				s8_log("MTL tiler heap: pass %ux%u load %u, %u draws: about %u of %u MiB used%s", w, h, p->load,
+				    p->draws, used, heap_mb, used + 1 >= heap_mb ? " (FULL)" : "");
+		}
+	}
 	if (logged++ < 40 || logged % 500 == 0)
 		s8_log("MTL pass %ux%u fmt %u load %u: %u draws (%u skipped), vt %llu us, frag %llu us",
 		    w, h, p->target.format, p->load, p->draws, p->skipped,
