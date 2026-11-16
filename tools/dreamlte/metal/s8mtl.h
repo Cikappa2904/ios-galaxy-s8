@@ -238,3 +238,6 @@ struct s8_pass {
 	char _name[48];         /* the kernel's function name */
 }
 @end
+
+/* Cleans and invalidates the CPU caches over a texture IOSurface (s8mtl_resources.m). */
+void s8_surface_sync(S8Texture *t);

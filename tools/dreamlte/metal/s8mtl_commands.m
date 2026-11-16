@@ -202,6 +202,7 @@ static void s8_cpu_clear(S8Texture *t, MTLClearColor c)
 {
 	if (t == nil || t->_cpu == NULL)
 		return;
+	s8_surface_sync(t);
 	unsigned bpp = s8_format_bpp(t->_format);
 	if (bpp == 4) {
 		uint32_t v = s8_pack(t->_format, c);
@@ -214,6 +215,7 @@ static void s8_cpu_clear(S8Texture *t, MTLClearColor c)
 		for (NSUInteger y = 0; y < t->_height; y++)
 			memset(t->_cpu + y * t->_rowBytes, 0, t->_width * bpp);
 	}
+	s8_surface_sync(t);
 }
 
 /*
@@ -272,6 +274,24 @@ static void s8_mini(S8Texture *t, unsigned snap, unsigned pass)
 	if (t == nil || t->_cpu == NULL || t->_rowBytes == 0 || s8_format_bpp(t->_format) != 4 || t->_width < 1000)
 		return;
 	unsigned bw = (unsigned)t->_width / 32, bh = (unsigned)t->_height / 32;
+	/* the samples as the CPU caches had them, then after the sync: how many
+	 * were stale tests the explanation of boot vary2 */
+	{
+		static uint32_t before[100 * 100];
+		unsigned n = 0, stale = 0;
+		for (unsigned by = 0; by < bh && by < 100; by++)
+			for (unsigned bx = 0; bx < bw && bx < 100; bx++)
+				memcpy(&before[n++], t->_cpu + (by * 32 + 16) * t->_rowBytes + (bx * 32 + 16) * 4, 4);
+		s8_surface_sync(t);
+		n = 0;
+		for (unsigned by = 0; by < bh && by < 100; by++)
+			for (unsigned bx = 0; bx < bw && bx < 100; bx++) {
+				uint32_t v;
+				memcpy(&v, t->_cpu + (by * 32 + 16) * t->_rowBytes + (bx * 32 + 16) * 4, 4);
+				stale += v != before[n++];
+			}
+		s8_log("MTL coherency %u %u: %u of %u samples stale in the CPU caches", snap, pass, stale, n);
+	}
 	s8_log("MTL ps %u %u: %ux%u of %lux%lu", snap, pass, bw, bh, (unsigned long)t->_width, (unsigned long)t->_height);
 	for (unsigned by = 0; by < bh; by++) {
 		char line[100];
@@ -321,6 +341,7 @@ static void s8_shot(S8Texture *t)
 	if (now - t0 < (uint64_t)at[taken[slot]] * 1000000000ULL)
 		return;
 	unsigned shots = ++taken[slot] + (slot ? 10 : 0);
+	s8_surface_sync(t);
 	unsigned bw = (unsigned)t->_width / 16, bh = (unsigned)t->_height / 16;
 	NSUInteger rb = t->_rowBytes ? t->_rowBytes : t->_width * 4;
 	s8_log("MTL shot %u: %ux%u of %lux%lu fmt %lu at %llu s", shots, bw, bh, (unsigned long)t->_width,
@@ -400,6 +421,7 @@ void s8_shadow_refresh(void);
 				static unsigned probed;
 				if (tg != nil && tg->_cpu != NULL && tg->_rowBytes && tg->_width >= 1000 &&
 				    s8_format_bpp(tg->_format) == 4 && probed++ < 80) {
+					s8_surface_sync(tg);
 					uint32_t a, b;
 					memcpy(&a, tg->_cpu + (tg->_height / 2) * tg->_rowBytes + (tg->_width / 2) * 4, 4);
 					memcpy(&b, tg->_cpu + (tg->_height * 9 / 10) * tg->_rowBytes + (tg->_width / 8) * 4, 4);
@@ -419,10 +441,13 @@ void s8_shadow_refresh(void);
 		} else if (p->kind == 3) {
 			S8Texture *s = p->src, *d = p->dst;
 			unsigned bpp = s8_format_bpp(s->_format);
+			s8_surface_sync(s);
+			s8_surface_sync(d);
 			if (s->_cpu != NULL && d->_cpu != NULL)
 				for (NSUInteger y = 0; y < p->sz.height; y++)
 					memcpy(d->_cpu + (p->dO.y + y) * d->_rowBytes + p->dO.x * bpp,
 					    s->_cpu + (p->so.y + y) * s->_rowBytes + p->so.x * bpp, p->sz.width * bpp);
+			s8_surface_sync(d);
 			blits++;
 		}
 	}

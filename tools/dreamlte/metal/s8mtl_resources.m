@@ -250,8 +250,10 @@ static void s8_copy_rows(uint8_t *dst, NSUInteger dstPitch, const uint8_t *src, 
 	if (level != 0 || _cpu == NULL || bytes == NULL)
 		return;
 	unsigned bpp = s8_format_bpp(_format);
+	s8_surface_sync(self);
 	s8_copy_rows(_cpu + r.origin.y * _rowBytes + r.origin.x * bpp, _rowBytes, bytes, bpr,
 	    r.size.width * bpp, r.size.height);
+	s8_surface_sync(self);
 }
 
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes
@@ -268,6 +270,7 @@ static void s8_copy_rows(uint8_t *dst, NSUInteger dstPitch, const uint8_t *src, 
 	if (level != 0 || _cpu == NULL || bytes == NULL)
 		return;
 	unsigned bpp = s8_format_bpp(_format);
+	s8_surface_sync(self);
 	s8_copy_rows(bytes, bpr, _cpu + r.origin.y * _rowBytes + r.origin.x * bpp, _rowBytes,
 	    r.size.width * bpp, r.size.height);
 }
@@ -431,6 +434,24 @@ void s8_shadow_refresh(void)
 	}
 	s8_nshadows = 0;
 	__atomic_store_n(&s8_shadow_lock, 0, __ATOMIC_RELEASE);
+}
+
+/*
+ * IOSurfaces are reached by the CPU through cached mappings (the IOSurface
+ * base address), by the GPU in memory: the kernel cleans and invalidates
+ * the CPU caches over a surface when it is mapped for the GPU (at every
+ * bind), not after the GPU wrote it. CPU readers after a pass (snapshot
+ * pictures, CPU blits, -getBytes:) could see stale lines: boot vary2 frame
+ * 103 showed no pixel changed by 13 passes whose draws were the same as
+ * frame 104's, which drew Settings. Same ioctl, used around CPU access.
+ */
+void s8_surface_sync(S8Texture *t)
+{
+	int ioctl(int, unsigned long, ...);
+	if (t == nil || t->_iosurface == NULL || s8_fd() < 0)
+		return;
+	struct s8mali_map_surface m = { .id = IOSurfaceGetID(t->_iosurface), .flags = S8MALI_MAP_FLUSH };
+	ioctl(s8_fd(), S8MALI_MAP_SURFACE, &m);
 }
 
 int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
