@@ -86,6 +86,9 @@ S8_FORWARDING
 		uint64_t start = s8_now_ns();
 		[cb s8_execute];
 		uint64_t end = s8_now_ns();
+		s8_perf.exec_ns += end - start;
+		s8_perf.cbs++;
+		s8_perf_tick();
 		s8d_exec_unlock();
 		[cb didScheduleWithStartTime:start endTime:start error:nil];
 		struct s8_completion *c = malloc(sizeof(*c));

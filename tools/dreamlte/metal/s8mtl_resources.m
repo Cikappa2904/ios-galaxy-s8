@@ -487,9 +487,23 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 	    !(t->_usage & 4 /* MTLTextureUsageRenderTarget */) && t->_rowBytes * t->_height <= (4u << 20);
 	if (out->gpu == 0 && t->_iosurface != NULL && !shadow_surface) {
 		/* The window stays valid until 16 other surfaces were mapped: map
-		 * at bind time, the command buffer runs right after encoding. */
-		struct s8mali_map_surface m = { .id = IOSurfaceGetID(t->_iosurface), .flags = S8MALI_MAP_FLUSH };
-		if (s8_fd() < 0 || ioctl(s8_fd(), S8MALI_MAP_SURFACE, &m) != 0) {
+		 * at bind time, the command buffer runs right after encoding.
+		 * The flush (clean+invalidate of the CPU caches over the whole
+		 * surface, 17 MB for the screen) is for texels the CPU wrote: a
+		 * render target is written by the GPU, and by our CPU clears and
+		 * blits, which flush after writing (s8_surface_sync); so once at its
+		 * first bind (lines dirtied when the surface was created). */
+		BOOL rt = (t->_usage & 4 /* MTLTextureUsageRenderTarget */) != 0;
+		uint32_t mflags = rt && t->_gpuClean ? 0 : S8MALI_MAP_FLUSH;
+		struct s8mali_map_surface m = { .id = IOSurfaceGetID(t->_iosurface), .flags = mflags };
+		uint64_t m0 = s8_now_ns();
+		int mrc = s8_fd() < 0 ? -1 : ioctl(s8_fd(), S8MALI_MAP_SURFACE, &m);
+		s8_perf.map_ns += s8_now_ns() - m0;
+		s8_perf.maps++;
+		s8_perf.flushes += mflags != 0;
+		if (mrc == 0 && rt)
+			t->_gpuClean = YES;
+		if (mrc != 0) {
 			if (logged++ < 10)
 				s8_log("MTL IOSurface %u: no GPU mapping", m.id);
 			return -1;
@@ -530,6 +544,7 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 			t->_shadowSize = size;
 		if (t->_shadow.gpu != 0) {
 			memcpy(t->_shadow.cpu, t->_cpu, size);
+			s8_perf.copy_bytes += size;
 			out->gpu = t->_shadow.gpu;
 			s8_shadow_note(t, size);
 		} else if (logged++ < 10) {

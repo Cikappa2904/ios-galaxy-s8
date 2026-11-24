@@ -123,6 +123,7 @@ id s8_forward(id self, SEL sel);
 	id _parent;             /* texture views share their parent's memory */
 	s8_mem _shadow;         /* GPU copy of texels the GPU cannot see (NoCopy buffers) */
 	NSUInteger _shadowSize;
+	BOOL _gpuClean;         /* render target: CPU caches already cleaned over it */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc;
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc iosurface:(void *)surface plane:(NSUInteger)plane;

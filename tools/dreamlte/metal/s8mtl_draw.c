@@ -2680,6 +2680,11 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 				    p->draws, used, heap_mb, used + 1 >= heap_mb ? " (FULL)" : "");
 		}
 	}
+	s8_perf.passes++;
+	s8_perf.full += w * h >= 1000000;
+	s8_perf.preload += p->load == 1;
+	s8_perf.vt_ns += t1 - t0;
+	s8_perf.frag_ns += t2 - t1;
 	if (logged++ < 40 || logged % 500 == 0)
 		s8_log("MTL pass %ux%u fmt %u load %u: %u draws (%u skipped), vt %llu us, frag %llu us",
 		    w, h, p->target.format, p->load, p->draws, p->skipped,

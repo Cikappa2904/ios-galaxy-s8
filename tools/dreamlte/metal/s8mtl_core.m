@@ -45,6 +45,28 @@ uint64_t s8_now_ns(void)
 	return mach_absolute_time() * 1000 / 26;
 }
 
+struct s8_perf s8_perf;
+
+const char *getprogname(void);
+
+void s8_perf_tick(void)
+{
+	static uint64_t since;
+	uint64_t now = s8_now_ns();
+	if (since == 0)
+		since = now;
+	if (now - since < 10000000000ULL)
+		return;
+	struct s8_perf p = s8_perf;
+	memset(&s8_perf, 0, sizeof(s8_perf));
+	s8_log("MTL perf %s %llu ms: %u cbs, exec %llu ms; %u passes (%u full-screen, %u preload), gpu vt %llu ms frag %llu ms; "
+	    "%u surface maps (%u flushed) %llu ms; copies %llu KiB", getprogname(),
+	    (unsigned long long)((now - since) / 1000000), p.cbs, (unsigned long long)(p.exec_ns / 1000000), p.passes,
+	    p.full, p.preload, (unsigned long long)(p.vt_ns / 1000000), (unsigned long long)(p.frag_ns / 1000000),
+	    p.maps, p.flushes, (unsigned long long)(p.map_ns / 1000000), (unsigned long long)(p.copy_bytes >> 10));
+	since = now;
+}
+
 /* ---- stand-in for messages not implemented yet ---- */
 
 static id s8_nil_imp(id self, SEL sel, ...)

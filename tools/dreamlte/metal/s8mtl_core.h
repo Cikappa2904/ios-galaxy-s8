@@ -20,3 +20,12 @@ void s8_mem_free(s8_mem *m);
 /* The /dev/s8mali allocations alive (slabs and big blocks); returns the count. */
 unsigned s8_mem_regions(uint64_t *gpu, void **cpu, uint64_t *size, unsigned max);
 uint64_t s8_now_ns(void);
+/* Where a process spends its Metal time, logged every 10 s by s8_perf_tick
+ * (command buffer execution, GPU vertex/tiler and fragment time, IOSurface
+ * mappings with and without the CPU cache flush, texel copies). */
+struct s8_perf {
+	uint64_t exec_ns, vt_ns, frag_ns, map_ns, copy_bytes;
+	unsigned cbs, passes, full, preload, maps, flushes;
+};
+extern struct s8_perf s8_perf;
+void s8_perf_tick(void);

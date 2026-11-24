@@ -44,6 +44,7 @@ void s8_log(const char *fmt, ...)
 
 int s8_fd(void) { return 3; }
 uint64_t s8_now_ns(void) { return 0; }
+struct s8_perf s8_perf;
 
 int s8_mem_alloc(s8_mem *m, uint64_t size, uint64_t align)
 {
