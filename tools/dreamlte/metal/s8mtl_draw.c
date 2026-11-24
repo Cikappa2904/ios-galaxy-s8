@@ -1189,6 +1189,8 @@ struct s8_drec {
 struct s8d_cmdbuf {
 	struct s8_drec *drec;
 	unsigned ndrec, drec_cap;
+	void *iscratch;                 /* cached copy of a draw's indices */
+	size_t iscratch_cap;
 	struct s8_late *late;
 	unsigned nlate, late_cap;
 	struct s8_arena arena;
@@ -1236,27 +1238,6 @@ static void s8_late_note(struct s8d_cmdbuf *cb, void *dst, const void *src, uint
 		cb->late_cap = cap;
 	}
 	cb->late[cb->nlate++] = (struct s8_late){ dst, src, (uint32_t)len };
-}
-
-static uint64_t s8_drec_hash(const void *const *cpu, const uint32_t *len)
-{
-	uint64_t h = 0xcbf29ce484222325ULL;
-	for (unsigned b = 0; b < 4; b++)
-		for (uint32_t i = 0; cpu[b] != NULL && i < len[b]; i++)
-			h = (h ^ ((const uint8_t *)cpu[b])[i]) * 0x100000001b3ULL;
-	return h;
-}
-
-static void s8_drec_range(const void *ic, unsigned isz, unsigned count, unsigned *lo, unsigned *range)
-{
-	uint32_t l = UINT32_MAX, hi = 0;
-	for (unsigned i = 0; i < count; i++) {
-		uint32_t v = isz == 2 ? ((const uint16_t *)ic)[i] : ((const uint32_t *)ic)[i];
-		l = MIN2(l, v);
-		hi = MAX2(hi, v);
-	}
-	*lo = l;
-	*range = hi - l + 1;
 }
 
 static struct s8_drec *s8_drec_new(struct s8d_cmdbuf *cb)
@@ -1415,28 +1396,19 @@ void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *chang
 	*copies = *changed = 0;
 	if (cb == NULL)
 		return;
-	static unsigned idx_logged;
-	for (unsigned i = 0; i < cb->ndrec; i++) {
-		struct s8_drec *r = &cb->drec[i];
-		if (r->ic != NULL) {
-			s8_drec_range(r->ic, r->isz, r->count, &r->lo2, &r->range2);
-			if ((r->lo2 != r->lo || r->range2 != r->range) && idx_logged++ < 40)
-				s8_log("MTL late indices: draw %u pass %d n %u: range %u+%u encoded, %u+%u at commit", i,
-				    r->pass, r->count, r->lo, r->range, r->lo2, r->range2);
-		} else {
-			r->lo2 = r->lo;
-			r->range2 = r->range;
-		}
-		r->vch = s8_drec_hash(r->vcpu, r->vlen) != r->vh;
-		r->fch = s8_drec_hash(r->fcpu, r->flen) != r->fh;
-	}
+	/*
+	 * Boot perf: 55 ms of CPU per Settings command buffer went here and
+	 * into the draw records. Buffers, bytes and indices live in GPU memory
+	 * the CPU maps write-combined (uncached): every load is a bus read
+	 * (~100+ ns), and the records hashed up to 1.5 KB a draw byte by byte,
+	 * at encode and again here, and rescanned the indices. The records now
+	 * keep only what costs no reads; the late copies are written again
+	 * without reading the destination first.
+	 */
 	for (unsigned i = 0; i < cb->nlate; i++) {
 		struct s8_late *l = &cb->late[i];
 		(*copies)++;
-		if (memcmp(l->dst, l->src, l->len) != 0) {
-			(*changed)++;
-			memcpy(l->dst, l->src, l->len);
-		}
+		memcpy(l->dst, l->src, l->len);
 	}
 }
 
@@ -1446,6 +1418,7 @@ void s8d_cmdbuf_free(struct s8d_cmdbuf *cb)
 		return;
 	free(cb->late);
 	free(cb->drec);
+	free(cb->iscratch);
 	s8_arena_release(&cb->arena);
 	free(cb->passes);
 	free(cb);
@@ -2007,8 +1980,8 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		rec->count = count;
 		rec->inst = instances;
 		rec->isz = index_size;
-		rec->lo = start;
-		rec->range = count;
+		rec->lo = rec->lo2 = start;
+		rec->range = rec->range2 = count;
 		for (int k = 0; k < 4; k++) {
 			rec->vp[k] = cb->viewport_set ? (float)cb->viewport[k] : -1.0f;
 			rec->sc[k] = cb->scissor[k];
@@ -2021,8 +1994,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		rec->sc_set = cb->scissor_set;
 		rec->cull = cb->cull;
 		rec->winding = cb->winding;
-		rec->vh = s8_drec_hash(rec->vcpu, rec->vlen);
-		rec->fh = s8_drec_hash(rec->fcpu, rec->flen);
+		rec->vh = rec->fh = 0;          /* no hashing: uncached reads (s8d_cmdbuf_refresh) */
 		if (index_size && index_cpu != NULL)
 			rec->ic = index_cpu;
 	}
@@ -2064,22 +2036,35 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 			S8_SKIP;
 			return;
 		}
+		/* one bulk copy out of the (uncached) buffer, then the scan */
+		size_t ibytes = (size_t)count * index_size;
+		if (ibytes > cb->iscratch_cap) {
+			void *n = realloc(cb->iscratch, ibytes);
+			if (n == NULL) {
+				S8_SKIP;
+				return;
+			}
+			cb->iscratch = n;
+			cb->iscratch_cap = ibytes;
+		}
+		memcpy(cb->iscratch, ic, ibytes);
+		const uint8_t *icc = cb->iscratch;
 		uint32_t lo = UINT32_MAX, hi = 0;
 		for (unsigned i = 0; i < count; i++) {
-			uint32_t v = index_size == 2 ? ((const uint16_t *)ic)[i] : ((const uint32_t *)ic)[i];
+			uint32_t v = index_size == 2 ? ((const uint16_t *)icc)[i] : ((const uint32_t *)icc)[i];
 			lo = MIN2(lo, v);
 			hi = MAX2(hi, v);
 		}
 		min_index = lo;
 		vertex_range = hi - lo + 1;
 		if (rec != NULL) {
-			rec->lo = lo;
-			rec->range = vertex_range;
+			rec->lo = rec->lo2 = lo;
+			rec->range = rec->range2 = vertex_range;
 		}
 		if (rec != NULL) {
 			rec->igpu = index_gpu;
 			for (unsigned k = 0; k < 6 && k < count; k++)
-				rec->idx[k] = index_size == 2 ? ((const uint16_t *)ic)[k] : ((const uint32_t *)ic)[k];
+				rec->idx[k] = index_size == 2 ? ((const uint16_t *)icc)[k] : ((const uint32_t *)icc)[k];
 		}
 		/* boot idx: copying the indices (all 0 1 2 2 3 0, cull none in
 		 * the Settings frames) did not help; kept as s8idxcopy=1 */
@@ -2091,7 +2076,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 				S8_SKIP;
 				return;
 			}
-			memcpy(ib.cpu, ic, (size_t)count * index_size);
+			memcpy(ib.cpu, icc, ibytes);
 			index_gpu = ib.gpu;
 			s8_late_note(cb, ib.cpu, ic, (uint64_t)count * index_size);
 		}

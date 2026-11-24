@@ -59,11 +59,12 @@ void s8_perf_tick(void)
 		return;
 	struct s8_perf p = s8_perf;
 	memset(&s8_perf, 0, sizeof(s8_perf));
-	s8_log("MTL perf %s %llu ms: %u cbs, exec %llu ms; %u passes (%u full-screen, %u preload), gpu vt %llu ms frag %llu ms; "
-	    "%u surface maps (%u flushed) %llu ms; copies %llu KiB", getprogname(),
-	    (unsigned long long)((now - since) / 1000000), p.cbs, (unsigned long long)(p.exec_ns / 1000000), p.passes,
-	    p.full, p.preload, (unsigned long long)(p.vt_ns / 1000000), (unsigned long long)(p.frag_ns / 1000000),
-	    p.maps, p.flushes, (unsigned long long)(p.map_ns / 1000000), (unsigned long long)(p.copy_bytes >> 10));
+	/* two lines: the log keeps 119 characters of each */
+	s8_log("MTL perf %s %llus: %u cb, exec %llu ms, %u pass (%u full %u preload), vt %llu frag %llu ms",
+	    getprogname(), (unsigned long long)((now - since) / 1000000000), p.cbs, (unsigned long long)(p.exec_ns / 1000000),
+	    p.passes, p.full, p.preload, (unsigned long long)(p.vt_ns / 1000000), (unsigned long long)(p.frag_ns / 1000000));
+	s8_log("MTL perf %s maps %u (%u flushed) %llu ms, copies %llu KiB", getprogname(), p.maps, p.flushes,
+	    (unsigned long long)(p.map_ns / 1000000), (unsigned long long)(p.copy_bytes >> 10));
 	since = now;
 }
 
