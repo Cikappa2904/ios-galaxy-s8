@@ -132,7 +132,7 @@ s8gpu_map(uint64_t va, uint64_t pa, uint64_t len)
 		if (e == NULL) {
 			return false;
 		}
-		*e = ((pa + o) & 0xfffffffff000ULL) | (1ULL << 6) | (1ULL << 10) | 3;
+		*e = ((pa + o) & 0xfffffffff000ULL) | (3ULL << 8) | (1ULL << 6) | (1ULL << 10) | 3; /* SH 3: Mali internal shareable, as panfrost; SH 0 left the tiler reading stale vertex job output */
 	}
 	return true;
 }

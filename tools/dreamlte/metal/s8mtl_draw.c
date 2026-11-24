@@ -3013,7 +3013,10 @@ static void s8d_selftest(void)
 				unsigned score[NK], lost[NK][NS];
 				bool pic[NS] = { false, false, false, false };
 				bool saved_copy = s8g.idx_copy;
-				for (unsigned k = 0; k < NK; k++) {
+				/* SH 3 page tables (kernel): only the baseline runs, as the
+				 * check that fresh memory no longer loses geometry */
+				const unsigned nk = 1;
+				for (unsigned k = 0; k < nk; k++) {
 					memset(&s8w, 0, sizeof(s8w));
 					s8g.idx_copy = saved_copy;
 					switch (k) {
@@ -3095,7 +3098,7 @@ static void s8d_selftest(void)
 					    lost[k][1], lost[k][2], lost[k][3]);
 				}
 				unsigned best = 0;
-				for (unsigned k = 1; k < NK; k++)
+				for (unsigned k = 1; k < nk; k++)
 					if (score[k] < score[best])
 						best = k;
 				memset(&s8w, 0, sizeof(s8w));

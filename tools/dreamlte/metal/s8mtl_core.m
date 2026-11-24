@@ -7,6 +7,11 @@
 
 int open(const char *, int, ...);
 int ioctl(int, unsigned long, ...);
+/* pthread.h is not on this include path: Darwin arm64 pthread_mutex_t
+ * (signature + 56 bytes) and PTHREAD_MUTEX_INITIALIZER. */
+struct s8_mutex { long sig; char opaque[56]; };
+int pthread_mutex_lock(struct s8_mutex *);
+int pthread_mutex_unlock(struct s8_mutex *);
 int vsnprintf(char *, size_t, const char *, va_list);
 void *memset(void *, int, size_t);
 uint64_t mach_absolute_time(void);
@@ -83,6 +88,9 @@ static struct s8_free *s8_freelist[S8_CLASSES];
 static uint8_t *s8_slab_cpu;
 static uint64_t s8_slab_gpu, s8_slab_used = S8_SLAB;
 static uint64_t s8_bytes_live;
+/* Metal buffers are created and freed on any thread: the slab, its free
+ * lists and the region table are shared. */
+static struct s8_mutex s8_mem_lock = { 0x32AAABA7, { 0 } };
 
 /* Every /dev/s8mali allocation alive, for s8_mem_regions (the dump of a
  * failed job chain, s8mtl_draw.c). */
@@ -110,6 +118,7 @@ static int s8_raw_alloc(uint64_t size, uint64_t *gpu, void **cpu)
 unsigned s8_mem_regions(uint64_t *gpu, void **cpu, uint64_t *size, unsigned max)
 {
 	unsigned n = 0;
+	pthread_mutex_lock(&s8_mem_lock);
 	for (unsigned i = 0; i < S8_REGIONS && n < max; i++) {
 		if (s8_region[i].size == 0)
 			continue;
@@ -118,10 +127,11 @@ unsigned s8_mem_regions(uint64_t *gpu, void **cpu, uint64_t *size, unsigned max)
 		size[n] = s8_region[i].size;
 		n++;
 	}
+	pthread_mutex_unlock(&s8_mem_lock);
 	return n;
 }
 
-int s8_mem_alloc(s8_mem *m, uint64_t size, uint64_t align)
+static int s8_mem_alloc_locked(s8_mem *m, uint64_t size, uint64_t align)
 {
 	memset(m, 0, sizeof(*m));
 	if (size == 0)
@@ -165,10 +175,19 @@ int s8_mem_alloc(s8_mem *m, uint64_t size, uint64_t align)
 	return 0;
 }
 
+int s8_mem_alloc(s8_mem *m, uint64_t size, uint64_t align)
+{
+	pthread_mutex_lock(&s8_mem_lock);
+	int r = s8_mem_alloc_locked(m, size, align);
+	pthread_mutex_unlock(&s8_mem_lock);
+	return r;
+}
+
 void s8_mem_free(s8_mem *m)
 {
 	if (m->cpu == NULL)
 		return;
+	pthread_mutex_lock(&s8_mem_lock);
 	if (m->big) {
 		struct s8mali_free f = { .gpu_va = m->gpu };
 		ioctl(s8_dev, S8MALI_FREE, &f);
@@ -185,6 +204,7 @@ void s8_mem_free(s8_mem *m)
 		f->next = s8_freelist[c];
 		s8_freelist[c] = f;
 	}
+	pthread_mutex_unlock(&s8_mem_lock);
 	memset(m, 0, sizeof(*m));
 }
 
