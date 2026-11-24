@@ -121,6 +121,26 @@ struct s8_ptr {
 	uint64_t gpu;
 };
 
+/*
+ * Candidate workarounds, chosen at boot by the stress test (s8d_selftest)
+ * among those that drew its fixed frames without losing a triangle:
+ *  touch   a new arena chunk is written by the CPU (zeros) and a DSB issued
+ *          before use (boot stress3: only passes that needed new chunks lost
+ *          their geometry)
+ *  heapclr the tiler heap's first MiB is zeroed before each pass
+ *  hmask1  tiler hierarchy reduced to the 16x16 level
+ *  barrier vertex and tiler jobs carry the job barrier bit
+ *  ips1    DRAW.instance_primitive_size 1 for single instances (gallium)
+ *  nopf    jobs suppress prefetch
+ */
+static struct {
+	bool touch, heapclr, hmask1, barrier, ips1, nopf;
+} s8w;
+
+/* every pooled chunk returned to the kernel (stress test: passes on fresh
+ * GPU memory) */
+static void s8_pool_drain(void);
+
 static struct s8_chunk *s8_chunk_get(void)
 {
 	pthread_mutex_lock(&s8_pool_lock);
@@ -134,10 +154,30 @@ static struct s8_chunk *s8_chunk_get(void)
 			free(c);
 			return NULL;
 		}
+		if (s8w.touch) {
+			memset(c->mem.cpu, 0, S8_CHUNK);
+#ifdef __aarch64__
+			__asm__ volatile("dsb sy" ::: "memory");
+#endif
+		}
 	}
 	c->used = 0;
 	c->next = NULL;
 	return c;
+}
+
+static void s8_pool_drain(void)
+{
+	pthread_mutex_lock(&s8_pool_lock);
+	struct s8_chunk *c = s8_pool;
+	s8_pool = NULL;
+	pthread_mutex_unlock(&s8_pool_lock);
+	while (c != NULL) {
+		struct s8_chunk *n = c->next;
+		s8_mem_free(&c->mem);
+		free(c);
+		c = n;
+	}
 }
 
 static void s8_arena_release(struct s8_arena *a)
@@ -2252,7 +2292,7 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 		cfg.thread_storage = p->tls.gpu;
 		cfg.offset_start = min_index;
 		cfg.instance_size = instances > 1 ? padded : 1;
-		cfg.instance_primitive_size = pan_padded_vertex_count(DIV_ROUND_UP(padded, pv));
+		cfg.instance_primitive_size = s8w.ips1 && instances <= 1 ? 1 : pan_padded_vertex_count(DIV_ROUND_UP(padded, pv));
 		cfg.uniform_buffers = fs_ubos;
 		cfg.textures = fs_tex;
 		cfg.samplers = fs_smp;
@@ -2265,8 +2305,8 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	pan_section_pack(tj.cpu, TILER_JOB, PADDING, padding);
 
 	struct pan_ptr vjp = { .cpu = vj.cpu, .gpu = vj.gpu }, tjp = { .cpu = tj.cpu, .gpu = tj.gpu };
-	unsigned vid = pan_jc_add_job(&p->jc, MALI_JOB_TYPE_VERTEX, false, false, 0, 0, &vjp, false);
-	pan_jc_add_job(&p->jc, MALI_JOB_TYPE_TILER, false, false, vid, 0, &tjp, false);
+	unsigned vid = pan_jc_add_job(&p->jc, MALI_JOB_TYPE_VERTEX, s8w.barrier, s8w.nopf, 0, 0, &vjp, false);
+	pan_jc_add_job(&p->jc, MALI_JOB_TYPE_TILER, s8w.barrier, s8w.nopf, vid, 0, &tjp, false);
 	if (p->njobs + 2 <= S8_LOG_JOBS) {     /* for the failure log */
 		p->jobs[p->njobs++] = vj;
 		p->jobs[p->njobs++] = tj;
@@ -2292,9 +2332,13 @@ static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass
 	 * same draws). DSB SY (allowed at EL0) completes them first, and again
 	 * after the job so nothing of its output is read early.
 	 */
+#ifdef __aarch64__
 	__asm__ volatile("dsb sy" ::: "memory");
+#endif
 	int rc = ioctl(s8_fd(), S8MALI_SUBMIT, &s);
+#ifdef __aarch64__
 	__asm__ volatile("dsb sy" ::: "memory");
+#endif
 	if (rc != 0 || s.result != 0) {
 		if (faults++ < 30) {
 			s8_log("MTL %s job chain failed: result %u js 0x%x irq 0x%x fault 0x%x at 0x%llx (%u draws)",
@@ -2535,8 +2579,8 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 		}
 		unsigned max_levels = (s8g.tiler_features >> 8) & 0xf;
 		pan_pack((struct mali_tiler_context_packed *)p->tiler_ctx.cpu, TILER_CONTEXT, cfg) {
-			cfg.hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(w, h, max_levels ? max_levels : 8,
-			    S8_TILE_SIZE, S8_TILER_HEAP);
+			cfg.hierarchy_mask = s8w.hmask1 ? 1 : GENX(pan_select_tiler_hierarchy_mask)(w, h,
+			    max_levels ? max_levels : 8, S8_TILE_SIZE, S8_TILER_HEAP);
 			cfg.fb_width = w;
 			cfg.fb_height = h;
 			cfg.heap = p->tiler_heap.gpu;
@@ -2601,7 +2645,7 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 	 * one overwritten tells how much of it the tiler used */
 	volatile uint32_t *hc = (volatile uint32_t *)s8g.tiler_heap.cpu;
 	unsigned heap_mb = S8_TILER_HEAP >> 20;
-	if (s8g.stress_heapclear && p->draws && hc != NULL)
+	if ((s8g.stress_heapclear || s8w.heapclr) && p->draws && hc != NULL)
 		memset((void *)hc, 0, 1u << 20);
 	if (p->draws && hc != NULL)
 		for (unsigned k = 1; k < heap_mb; k++)
@@ -2935,140 +2979,138 @@ static void s8d_selftest(void)
 				float v[16] = { nx0, ny0, 0, 0, nx1, ny0, 1, 0, nx1, ny1, 1, 1, nx0, ny1, 0, 1 };
 				memcpy((uint8_t *)svb.cpu + q * 64, v, sizeof(v));
 			}
-			struct s8d_texture small = { ssmall.gpu, 96, 96, 96 * 4, 80 };
 			struct s8d_texture white = { swhite.gpu, 16, 16, 64, 80 };
 			struct s8d_sampler smp = { .normalized = 1 };
-			double grey[4] = { 0.95, 0.95, 0.97, 1 }, black[4] = { 0, 0, 0, 1 };
+			double grey[4] = { 0.95, 0.95, 0.97, 1 };
 			/*
-			 * boot stress: every variant lost 100 of 240 triangles per run,
-			 * the same ones each run (234-239 in the first), even one
-			 * cleared pass without preload. Narrowing it down:
-			 *  0 multi-pass with preload and small passes (as before)
-			 *  2 one cleared pass, indexed, buffer offset per draw
-			 *  3 one pass, triangle strips of 4 (as the 64x64 self-test that
-			 *    works), buffer offset per draw
-			 *  4 one pass, strips, buffer bound once, vertexStart 4q
-			 *  5 one pass, indexed, only the first 8 quads
-			 *  6 one pass, indexed, a 1440x1440 target (first 58 quads)
-			 * Variants 2 and 3 also print their draws (MTL dr/dq 902/903)
-			 * and the picture (MTL sp: rows every 8 px, columns every 32:
-			 * W white, . grey, 0 untouched, ? other).
+			 * Boot stress3 reviewed offline: strips never lost anything;
+			 * indexed passes lost nearly everything only in the first run
+			 * of variants 0 and 2, the runs that needed new arena chunks
+			 * (fresh GPU memory), and none in later identical runs. Its
+			 * 1440x1440 variant drew the 2960-high quads squeezed to half
+			 * height, so its losses were the test's own. Now: scenarios on
+			 * fresh memory (the arena pool returned to the kernel first) and
+			 * on reused memory, strips on fresh memory, and a 1440x1440
+			 * target with its own vertices; each candidate workaround (s8w)
+			 * runs them all twice, and the one losing nothing (or least)
+			 * stays on for iOS. Failing baseline runs print their picture.
 			 */
-			/*
-			 * boot stress3 (valid geometry): strips always right; indexed
-			 * draws lost nearly all triangles in their first run at
-			 * 1440x2960 and none after, and on a 1440x1440 target 80 of 116
-			 * in every run, in bands. Same input, result depending on what
-			 * ran before: memory or state the GPU reads but the driver does
-			 * not set. Order: 6 1440x1440 indexed, 7 1440x1440 strips, 6
-			 * again, 2 1440x2960 indexed, 9 = 2 with the tiler heap's
-			 * first MiB zeroed before each pass, 10 = 6 with that, 11 = 6
-			 * with the indices copied into the arena, 2 again. The first
-			 * failing run of each prints its picture (MTL sp).
-			 */
-			static const unsigned vars[] = { 6, 7, 6, 2, 9, 10, 11, 2 };
-			for (unsigned vi = 0; vi < sizeof(vars) / sizeof(vars[0]); vi++) {
-				unsigned var = vars[vi];
-				bool small_t = var == 6 || var == 7 || var == 10 || var == 11;
-				unsigned th = small_t ? 1440 : SH, nqv = var == 5 ? 8 : small_t ? 58 : NQ;
-				bool pic_done = false, saved_copy = s8g.idx_copy;
-				s8g.stress_heapclear = var == 9 || var == 10;
-				s8g.idx_copy = var == 11 ? true : saved_copy;
-				struct s8d_texture tgt = { srt.gpu, SW, th, SW * 4, 80 };
-				unsigned tot_missing = 0, runs_bad = 0, minm = ~0u, maxm = 0;
-				for (unsigned it = 0; it < ITER; it++) {
-					memset(srt.cpu, 0, SW * SH * 4);
-					struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
-					if (cb == NULL)
-						break;
-					cb->current = -1;
-					int pidx[2 * PASSES + 2];
-					unsigned np = 0, q = 0;
-					unsigned npasses = var != 0 ? 1 : PASSES + 1;
-					for (unsigned ps_i = 0; ps_i < npasses; ps_i++) {
-						bool first = ps_i == 0;
-						pidx[np++] = s8d_pass_begin(cb, &tgt, first ? 2 : 1, grey);
-						s8d_set_viewport(cb, 0, 0, SW, th, 0, 1);
-						unsigned nq = var != 0 ? nqv : first ? 0 : NQ / PASSES;
-						for (unsigned k = 0; k < nq && q < nqv; k++, q++) {
-							s8d_set_pipeline(cb, ps);
-							if (var == 4)
-								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu, svb.cpu, NQ * 64);
-							else
-								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu + q * 64, (uint8_t *)svb.cpu + q * 64, 64);
-							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
-							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
-							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
-							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
-							if (var == 3 || var == 7)
-								s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
-							else if (var == 4)
-								s8d_draw(cb, 4, 4 * q, 4, 1, 0, 0, NULL);
-							else
-								s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
-						}
-						s8d_pass_end(cb);
-						if (var == 0 && ps_i + 1 < npasses) {
-							pidx[np++] = s8d_pass_begin(cb, &small, 2, black);
-							s8d_set_viewport(cb, 0, 0, 96, 96, 0, 1);
-							s8d_set_pipeline(cb, ps);
-							s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, svb.gpu, svb.cpu, 64);
-							s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
-							s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
-							s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
-							s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
-							s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
-							s8d_pass_end(cb);
-						}
-					}
-					int fail = 0;
-					for (unsigned k = 0; k < np; k++)
-						fail |= pidx[k] < 0 || s8d_pass_execute(cb, pidx[k]) != 0;
-					s8d_cmdbuf_free(cb);
-					/* centroids of both triangles of every quad, and the
-					 * gap between quads (must stay grey) */
-					volatile uint32_t *px = srt.cpu;
-					unsigned missing = 0, bad_bg = 0;
-					char where[64];
-					int wn = 0;
-					where[0] = 0;
-					for (unsigned qq = 0; qq < nqv; qq++) {
-						unsigned y0 = 8 + 24 * qq;
-						uint32_t ur = px[(y0 + 5) * SW + 60 + 880], ll = px[(y0 + 11) * SW + 60 + 440];
-						uint32_t gap = px[(y0 + 20) * SW + 720];
-						missing += (ur != 0xffffffffu) + (ll != 0xffffffffu);
-						bad_bg += gap == 0xffffffffu || gap == 0;
-						if ((ur != 0xffffffffu || ll != 0xffffffffu) && wn < 50)
-							wn += snprintf(where + wn, sizeof(where) - wn, " %u%s", qq,
-							    ur != 0xffffffffu && ll != 0xffffffffu ? "" : ur != 0xffffffffu ? "u" : "l");
-					}
-					if (missing && !pic_done) {
-						pic_done = true;
-						volatile uint32_t *pp = srt.cpu;
-						for (unsigned yy = 4; yy < MIN2(th, 1440u); yy += 8) {
-							char row[50];
-							unsigned n = 0;
-							for (unsigned xx = 16; xx < SW && n < 46; xx += 32) {
-								uint32_t v = pp[yy * SW + xx];
-								row[n++] = v == 0xffffffffu ? 0x57 : v == 0 ? 0x30 : (v & 0xffffff) == 0xf2f2f7 ||
-								    (v & 0xffffff) == 0xf7f2f2 ? 0x2e : 0x3f;
-							}
-							row[n] = 0;
-							s8_log("MTL sp %u.%u %4u: %s", vi, it, yy, row);
-						}
-					}
-					tot_missing += missing;
-					runs_bad += missing != 0;
-					minm = MIN2(minm, missing);
-					maxm = MAX2(maxm, missing);
-					if (missing || bad_bg || fail || it == 0)
-						s8_log("MTL stress v%u run %u: %u of %u triangles missing, %u bad gaps%s, quads%s", var, it,
-						    missing, 2 * nqv, bad_bg, fail ? ", a pass failed" : "", where);
+			{
+				enum { NQ2 = 58, SH2 = 1440 };
+				s8_mem svb2;
+				memset(&svb2, 0, sizeof(svb2));
+				bool have2 = s8_mem_alloc(&svb2, NQ2 * 64, 256) == 0;
+				for (unsigned q = 0; have2 && q < NQ2; q++) {
+					float x0 = 60, x1 = 1380, y0 = 8 + 24.0f * q, y1 = y0 + 16;
+					float nx0 = x0 / SW * 2 - 1, nx1 = x1 / SW * 2 - 1, ny0 = 1 - y0 / SH2 * 2, ny1 = 1 - y1 / SH2 * 2;
+					float v[16] = { nx0, ny0, 0, 0, nx1, ny0, 1, 0, nx1, ny1, 1, 1, nx0, ny1, 0, 1 };
+					memcpy((uint8_t *)svb2.cpu + q * 64, v, sizeof(v));
 				}
-				s8_log("MTL stress v%u: %u of %u runs lost triangles, %u lost in all (min %u max %u per run)", var,
-				    runs_bad, (unsigned)ITER, tot_missing, minm, maxm);
-				s8g.stress_heapclear = false;
+				enum { NK = 8, NS = 4 };
+				static const char *const cname[NK] = { "none", "touch", "heapclr", "hmask1", "barrier", "idxcopy",
+					"ips1", "nopf" };
+				static const char *const sname[NS] = { "fresh", "reuse", "fresh-strips", "1440" };
+				unsigned score[NK], lost[NK][NS];
+				bool pic[NS] = { false, false, false, false };
+				bool saved_copy = s8g.idx_copy;
+				for (unsigned k = 0; k < NK; k++) {
+					memset(&s8w, 0, sizeof(s8w));
+					s8g.idx_copy = saved_copy;
+					switch (k) {
+					case 1: s8w.touch = true; break;
+					case 2: s8w.heapclr = true; break;
+					case 3: s8w.hmask1 = true; break;
+					case 4: s8w.barrier = true; break;
+					case 5: s8g.idx_copy = true; break;
+					case 6: s8w.ips1 = true; break;
+					case 7: s8w.nopf = true; break;
+					}
+					score[k] = 0;
+					for (unsigned sc = 0; sc < NS; sc++) {
+						lost[k][sc] = 0;
+						if (sc == 3 && !have2)
+							continue;
+						for (unsigned it = 0; it < 2; it++) {
+							if (sc == 0 || sc == 2)
+								s8_pool_drain();
+							bool strips = sc == 2;
+							unsigned th = sc == 3 ? SH2 : SH, nqv = sc == 3 ? NQ2 : NQ;
+							s8_mem *vbm = sc == 3 ? &svb2 : &svb;
+							memset(srt.cpu, 0, SW * SH * 4);
+							struct s8d_texture tgt = { srt.gpu, SW, th, SW * 4, 80 };
+							struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
+							if (cb == NULL)
+								break;
+							cb->current = -1;
+							int pass = s8d_pass_begin(cb, &tgt, 2, grey);
+							s8d_set_viewport(cb, 0, 0, SW, th, 0, 1);
+							for (unsigned q = 0; q < nqv; q++) {
+								s8d_set_pipeline(cb, ps);
+								s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, vbm->gpu + q * 64, (uint8_t *)vbm->cpu + q * 64,
+								    64);
+								s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
+								s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
+								s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &white);
+								s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+								if (strips)
+									s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
+								else
+									s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
+							}
+							s8d_pass_end(cb);
+							int fail = pass < 0 || s8d_pass_execute(cb, pass) != 0;
+							s8d_cmdbuf_free(cb);
+							volatile uint32_t *px = srt.cpu;
+							unsigned missing = 0, bad = 0;
+							for (unsigned qq = 0; qq < nqv; qq++) {
+								unsigned y0 = 8 + 24 * qq;
+								uint32_t ur = px[(y0 + 5) * SW + 940], ll = px[(y0 + 11) * SW + 500];
+								uint32_t gap = px[(y0 + 20) * SW + 720] & 0xffffff;
+								missing += (ur != 0xffffffffu) + (ll != 0xffffffffu);
+								bad += gap != 0xf2f2f7 && gap != 0xf7f2f2;
+							}
+							lost[k][sc] += missing + bad + (fail ? 1000 : 0);
+							if (missing || bad || fail) {
+								s8_log("MTL stress %s/%s run %u: %u of %u triangles missing, %u bad gaps%s", cname[k],
+								    sname[sc], it, missing, 2 * nqv, bad, fail ? ", pass failed" : "");
+								if (k == 0 && !pic[sc]) {
+									pic[sc] = true;
+									for (unsigned yy = 4; yy < MIN2(th, 1440u); yy += 8) {
+										char row[50];
+										unsigned n = 0;
+										for (unsigned xx = 16; xx < SW && n < 46; xx += 32) {
+											uint32_t v = px[yy * SW + xx];
+											row[n++] = v == 0xffffffffu ? 0x57 : v == 0 ? 0x30 :
+											    (v & 0xffffff) == 0xf2f2f7 || (v & 0xffffff) == 0xf7f2f2 ? 0x2e : 0x3f;
+										}
+										row[n] = 0;
+										s8_log("MTL sp %u %4u: %s", sc, yy, row);
+									}
+								}
+							}
+						}
+						score[k] += lost[k][sc];
+					}
+					s8_log("MTL stress %s: lost fresh %u, reuse %u, fresh strips %u, 1440 %u", cname[k], lost[k][0],
+					    lost[k][1], lost[k][2], lost[k][3]);
+				}
+				unsigned best = 0;
+				for (unsigned k = 1; k < NK; k++)
+					if (score[k] < score[best])
+						best = k;
+				memset(&s8w, 0, sizeof(s8w));
 				s8g.idx_copy = saved_copy;
+				switch (best) {
+				case 1: s8w.touch = true; break;
+				case 2: s8w.heapclr = true; break;
+				case 3: s8w.hmask1 = true; break;
+				case 4: s8w.barrier = true; break;
+				case 5: s8g.idx_copy = true; break;
+				case 6: s8w.ips1 = true; break;
+				case 7: s8w.nopf = true; break;
+				}
+				s8_log("MTL stress: workaround %s for iOS (it lost %u, none lost %u)", cname[best], score[best], score[0]);
+				s8_mem_free(&svb2);
 			}
 		} else {
 			s8_log("MTL stress: no memory or pipeline");
