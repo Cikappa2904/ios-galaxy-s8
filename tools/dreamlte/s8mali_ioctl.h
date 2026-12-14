@@ -12,8 +12,8 @@
  *
  * Surfaces: S8MALI_MAP_SURFACE maps an IOSurface's pages into one of the
  * kernel's GPU windows (least recently mapped is reused) so job chains can
- * sample or render to it. A window stays valid until 16 other surfaces
- * have been mapped; map again before each command buffer that uses it.
+ * sample or render to it. A window stays valid until 40 other surfaces
+ * have been used; map again before each command buffer that uses it.
  *
  * Jobs: S8MALI_SUBMIT starts a job chain (GPU address of the first job
  * header) on a job slot -- 0 fragment, 1 vertex/tiler/compute -- and waits
@@ -30,10 +30,13 @@ struct s8mali_info {
 	uint32_t gpu_id;                /* GPU_ID, 0x60a00001 on the S8 */
 	uint32_t shader_present;        /* SHADER_PRESENT low word */
 	uint32_t tiler_features;        /* TILER_FEATURES */
-	uint32_t ready;                 /* 1: powered, AS0 on */
+	uint32_t ready;                 /* S8MALI_READY_* */
 	uint64_t heap_base, heap_size;  /* GPU memory pool (physical) */
 	uint64_t heap_free;
 };
+
+#define S8MALI_READY            1       /* powered, AS0 on */
+#define S8MALI_READY_BUSY       2       /* S8MALI_MAP_BUSY/DONE and 40 surface windows */
 
 struct s8mali_alloc {
 	uint64_t size;                  /* in: bytes (rounded to 64 KiB) */
@@ -66,6 +69,8 @@ struct s8mali_map_surface {
 	uint32_t bytes_per_row, pixel_format;
 };
 #define S8MALI_MAP_FLUSH        1       /* clean+invalidate the CPU caches first */
+#define S8MALI_MAP_BUSY         2       /* only: GPU work for the surface is queued, the panel waits */
+#define S8MALI_MAP_DONE         4       /* only: that work is done (one per BUSY) */
 
 struct s8mali_log {
 	char text[120];                 /* NUL-terminated; printed as "S8 MALI| ..." */

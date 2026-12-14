@@ -206,10 +206,14 @@ struct s8_pass {
 	unsigned _npasses, _cap;
 	struct s8d_cmdbuf *_draw;
 	uint64_t _born;                 /* creation time (MTL perf) */
+	id *_held;                      /* what the GPU will use, until completed */
+	unsigned _nheld, _heldCap;
 }
+- (void)s8_hold:(id)object;
 - (unsigned)s8_newPass;
 - (struct s8_pass *)s8_pass:(unsigned)index;
 - (struct s8d_cmdbuf *)s8_draw;
+- (void)s8_prepare;
 - (void)s8_execute;
 @end
 

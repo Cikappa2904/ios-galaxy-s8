@@ -30,6 +30,71 @@ struct s8_completion {
 	uint64_t start, end;
 };
 
+/*
+ * Asynchronous execution (backboardd; boot-arg s8async=0 turns it off).
+ * Boot turbo: per frame 19 ms of passes, then 9 ms of encoding the next one,
+ * then the gap: 30 frames/s at best with a CPU and a GPU that each waited for
+ * the other. -submitCommandBuffers: now copies what the CPU may change after
+ * the commit and leaves the passes to one serial queue, two command buffers
+ * at most. CoreAnimation swaps right after the commit, so the kernel is told
+ * which surfaces have work queued (S8MALI_MAP_BUSY) and holds the panel copy.
+ */
+void *dispatch_get_global_queue(long identifier, unsigned long flags);
+void dispatch_set_target_queue(void *object, void *queue);
+void *dispatch_semaphore_create(long value);
+long dispatch_semaphore_wait(void *sem, uint64_t timeout);
+long dispatch_semaphore_signal(void *sem);
+int strcmp(const char *, const char *);
+const char *getprogname(void);
+int ioctl(int, unsigned long, ...);
+
+static void *s8_async_queue, *s8_async_slots;
+
+static BOOL s8_async(void)
+{
+	static int on = -1;
+	int v = __atomic_load_n(&on, __ATOMIC_ACQUIRE);
+	if (v >= 0)
+		return v;
+	static int lock;
+	while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE))
+		;
+	if (on < 0) {
+		struct s8mali_info info;
+		memset(&info, 0, sizeof(info));
+		v = strcmp(getprogname(), "backboardd") == 0 && !s8_bootarg("s8async=0") && s8_fd() >= 0 &&
+		    ioctl(s8_fd(), S8MALI_INFO, &info) == 0 && (info.ready & S8MALI_READY_BUSY);
+		if (v) {
+			s8_async_queue = dispatch_queue_create("org.ios-galaxy-s8.mali.execute", NULL);
+			dispatch_set_target_queue(s8_async_queue, dispatch_get_global_queue(0x21, 0));
+			s8_async_slots = dispatch_semaphore_create(2);
+		}
+		s8_log("MTL asynchronous execution %s [%s]", v ? "on" : "off", getprogname());
+		__atomic_store_n(&on, v, __ATOMIC_RELEASE);
+	}
+	__atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+	return on;
+}
+
+uint32_t IOSurfaceGetID(void *surface);
+
+/* The surfaces a command buffer draws into, to the kernel: FLAG is BUSY or DONE. */
+static void s8_mark_targets(S8CommandBuffer *cb, uint32_t flag)
+{
+	for (unsigned i = 0; i < cb->_npasses; i++) {
+		id o = cb->_passes[i].kind == 1 ? cb->_passes[i].target : cb->_passes[i].kind == 3 ? cb->_passes[i].dst : nil;
+		while (o != nil && [o isKindOfClass:[S8Texture class]] && ((S8Texture *)o)->_iosurface == NULL)
+			o = ((S8Texture *)o)->_parent;
+		if (o == nil || ![o isKindOfClass:[S8Texture class]])
+			continue;
+		struct s8mali_map_surface m;
+		memset(&m, 0, sizeof(m));
+		m.id = IOSurfaceGetID(((S8Texture *)o)->_iosurface);
+		m.flags = flag;
+		ioctl(s8_fd(), S8MALI_MAP_SURFACE, &m);
+	}
+}
+
 static void s8_complete(void *ctx)
 {
 	struct s8_completion *c = ctx;
@@ -82,31 +147,60 @@ S8_FORWARDING
 - (BOOL)setBackgroundGPUPriority:(NSUInteger)priority { (void)priority; return YES; }
 - (void)setCompletionQueue:(id)queue { _completionQueue = queue; }
 
+/* Runs C's command buffer and passes C on to the completion queue. */
+static void s8_run(struct s8_completion *c, BOOL scheduled)
+{
+	S8CommandBuffer *cb = c->buffer;
+	s8d_exec_lock();
+	c->start = s8_now_ns();
+	[cb s8_execute];
+	c->end = s8_now_ns();
+	s8_perf.exec_ns += c->end - c->start;
+	s8_perf.cbs++;
+	s8_perf_tick();
+	s8d_exec_unlock();
+	/* -presentDrawable: acts on this: in apps only once the picture exists */
+	if (!scheduled)
+		[cb didScheduleWithStartTime:c->start endTime:c->start error:nil];
+	dispatch_async_f(c->queue->_completion, c, s8_complete);
+}
+
+static void s8_run_async(void *ctx)
+{
+	struct s8_completion *c = ctx;
+	S8CommandBuffer *cb = [c->buffer retain];
+	s8_run(c, YES);
+	s8_mark_targets(cb, S8MALI_MAP_DONE);
+	[cb release];
+	dispatch_semaphore_signal(s8_async_slots);
+}
+
 - (void)submitCommandBuffers:(const id *)buffers count:(NSUInteger)count
 {
 	for (NSUInteger i = 0; i < count; i++) {
 		S8CommandBuffer *cb = buffers[i];
-		s8d_exec_lock();
-		uint64_t start = s8_now_ns();
-		[cb s8_execute];
-		uint64_t end = s8_now_ns();
-		s8_perf.exec_ns += end - start;
-		s8_perf.open_ns += start - cb->_born;
+		uint64_t now = s8_now_ns();
+		/* CPU time: "open" from creation to commit, "gap" from the end of the
+		 * last commit to the creation of this one */
+		s8_perf.open_ns += now - cb->_born;
 		if (s8_last_end != 0 && cb->_born > s8_last_end && cb->_born - s8_last_end < 100000000ull) {
 			s8_perf.gap_ns += cb->_born - s8_last_end;
 			s8_perf.gaps++;
 		}
-		s8_last_end = end;
-		s8_perf.cbs++;
-		s8_perf_tick();
-		s8d_exec_unlock();
-		[cb didScheduleWithStartTime:start endTime:start error:nil];
+		[cb s8_prepare];
 		struct s8_completion *c = malloc(sizeof(*c));
 		c->queue = [self retain];
 		c->buffer = [cb retain];
-		c->start = start;
-		c->end = end;
-		dispatch_async_f(_completion, c, s8_complete);
+		if (s8_async()) {
+			s8_mark_targets(cb, S8MALI_MAP_BUSY);
+			[cb didScheduleWithStartTime:now endTime:now error:nil];
+			dispatch_semaphore_wait(s8_async_slots, ~0ull);
+			s8_perf.slot_ns += s8_now_ns() - now;
+			dispatch_async_f(s8_async_queue, c, s8_run_async);
+		} else {
+			s8_run(c, NO);
+		}
+		s8_last_end = s8_now_ns();
 	}
 }
 
@@ -140,9 +234,28 @@ static unsigned s8_frames, s8_draws_total;
 	return _draw;
 }
 
+/* Kept until the command buffer is done: the GPU may read it long after the
+ * encoder moved on. A frame has some hundred different ones. */
+- (void)s8_hold:(id)object
+{
+	if (object == nil)
+		return;
+	for (unsigned i = _nheld; i-- > 0;)
+		if (_held[i] == object)
+			return;
+	if (_nheld == _heldCap) {
+		_heldCap = _heldCap ? _heldCap * 2 : 64;
+		_held = realloc(_held, _heldCap * sizeof(*_held));
+	}
+	_held[_nheld++] = [object retain];
+}
+
 - (void)dealloc
 {
 	s8d_cmdbuf_free(_draw);
+	for (unsigned i = 0; i < _nheld; i++)
+		[_held[i] release];
+	free(_held);
 	for (unsigned i = 0; i < _npasses; i++) {
 		[_passes[i].target release];
 		[_passes[i].src release];
@@ -387,9 +500,9 @@ static void s8_shot(S8Texture *t)
 void s8_shadow_refresh(void);
 void s8_xr_convert(S8Texture *t, BOOL to10);
 
-- (void)s8_execute
+/* At the commit: the last CPU writes into the copies the GPU reads. */
+- (void)s8_prepare
 {
-	unsigned draws = 0, clears = 0, blits = 0, gpu = 0;
 	/* copied textures again, with what was written since they were bound */
 	uint64_t p0 = s8_now_ns();
 	s8_shadow_refresh();
@@ -411,6 +524,11 @@ void s8_xr_convert(S8Texture *t, BOOL to10);
 			s8_log("MTL late writes: %u of %u copies changed after encoding (total %llu of %llu)", changed,
 			    copies, (unsigned long long)tot_changed, (unsigned long long)tot_copies);
 	}
+}
+
+- (void)s8_execute
+{
+	unsigned draws = 0, clears = 0, blits = 0, gpu = 0;
 	/* Per-pass pictures of complex frames (12 passes or more: an app such
 	 * as Settings, not the lock screen; boot diag4's timed snapshots all
 	 * fell on the lock screen): one frame every 10 s at most, 10 frames. */
@@ -425,6 +543,9 @@ void s8_xr_convert(S8Texture *t, BOOL to10);
 	for (unsigned i = 0; i < _npasses; i++)
 		if (_passes[i].kind == 1)
 			s8_xr_convert(_passes[i].target, NO);
+	for (unsigned i = 0; i < _nheld; i++)
+		if ([_held[i] isKindOfClass:[S8Texture class]])
+			s8_xr_convert(_held[i], NO);
 	for (unsigned i = 0; i < _npasses; i++) {
 		struct s8_pass *p = &_passes[i];
 		if (p->kind == 1) {
@@ -507,7 +628,7 @@ void s8_xr_convert(S8Texture *t, BOOL to10);
 	{
 		static unsigned over_logged;
 		if (s8_cb_nsurf > 16 && over_logged++ < 60)
-			s8_log("MTL cb: %u IOSurfaces mapped (> 16 kernel windows), %u passes, %u draws", s8_cb_nsurf,
+			s8_log("MTL cb: %u IOSurfaces mapped (> 16), %u passes, %u draws", s8_cb_nsurf,
 			    _npasses, draws);
 		s8_cb_nsurf = 0;
 	}
@@ -623,6 +744,7 @@ S8_FORWARDING
 {
 	S8RenderPipelineState *ps = state;
 	[self p]->pipelines++;
+	[_cb s8_hold:state];
 	if ([self d] != NULL)
 		s8d_set_pipeline([self d], ps ? ps->_gpu : NULL);
 }
@@ -634,6 +756,7 @@ S8_FORWARDING
 	if (i >= S8D_MAX_BUFFERS)
 		return;
 	_buffers[stage][i] = b;
+	[_cb s8_hold:b];
 	s8_bind_buffer([self d], stage, i, b, o);
 }
 - (void)setVertexBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i
@@ -657,7 +780,7 @@ S8_FORWARDING
 	if ([self d] != NULL)
 		s8d_set_bytes([self d], S8D_STAGE_VERTEX, (unsigned)i, p, l);
 }
-- (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { s8_bind_texture([self d], S8D_STAGE_VERTEX, i, t); }
+- (void)setVertexTexture:(id)t atIndex:(NSUInteger)i { [_cb s8_hold:t]; s8_bind_texture([self d], S8D_STAGE_VERTEX, i, t); }
 - (void)setVertexSamplerState:(id)s atIndex:(NSUInteger)i
 {
 	S8SamplerState *ss = s;
@@ -685,11 +808,11 @@ S8_FORWARDING
 	if ([self d] != NULL)
 		s8d_set_bytes([self d], S8D_STAGE_FRAGMENT, (unsigned)i, p, l);
 }
-- (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i { s8_bind_texture([self d], S8D_STAGE_FRAGMENT, i, t); }
+- (void)setFragmentTexture:(id)t atIndex:(NSUInteger)i { [_cb s8_hold:t]; s8_bind_texture([self d], S8D_STAGE_FRAGMENT, i, t); }
 - (void)setFragmentTextures:(const id *)t withRange:(NSRange)r
 {
 	for (NSUInteger k = 0; k < r.length; k++)
-		s8_bind_texture([self d], S8D_STAGE_FRAGMENT, r.location + k, t[k]);
+		[self setFragmentTexture:t[k] atIndex:r.location + k];
 }
 - (void)setFragmentSamplerState:(id)s atIndex:(NSUInteger)i
 {
@@ -746,6 +869,7 @@ S8_FORWARDING
 {
 	S8Buffer *buf = b;
 	[self p]->draws++;
+	[_cb s8_hold:b];
 	if ([self d] == NULL || buf == nil)
 		return;
 	unsigned size = t == 1 ? 4 : 2;   /* MTLIndexTypeUInt32 = 1 */
