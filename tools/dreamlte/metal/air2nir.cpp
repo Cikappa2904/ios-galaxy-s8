@@ -1961,6 +1961,117 @@ static uint32_t regfmt(nir_alu_type t)
 	}
 }
 
+/*
+ * Derivatives. Galaxy S8+ boot mem60: CoreAnimation's rounded corners
+ * (coverage 0.5 + (1 - d) / fwidth(d)) came out with fwidth(d) = 2 |d|, as if
+ * Mesa's CLPER_OLD.i32 read 0 from the neighbouring lanes. Variants, of which
+ * the driver's self-test picks one that works (-g N):
+ *   1: CLPER with the lane number masked to 0..3 (mesa-patches/0002);
+ *   2: no lane exchange: the expression is evaluated again with its varyings
+ *      interpolated one pixel away.
+ */
+extern "C" int bi_s8_clper_mask_lane;
+
+static unsigned count_derivatives(nir_shader *s)
+{
+	unsigned n = 0;
+	nir_foreach_function_impl(impl, s)
+		nir_foreach_block(block, impl)
+			nir_foreach_instr(instr, block)
+				if (instr->type == nir_instr_type_intrinsic) {
+					nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+					n += op == nir_intrinsic_ddx || op == nir_intrinsic_ddy;
+				}
+	return n;
+}
+
+/* DEF evaluated OFFSET pixels away; null if it depends on anything but
+ * arithmetic, constants, uniforms and smooth varyings. */
+static nir_def *shifted(nir_builder *b, nir_def *d, nir_def *offset, std::map<nir_def *, nir_def *> &done)
+{
+	auto it = done.find(d);
+	if (it != done.end())
+		return it->second;
+	nir_instr *in = d->parent_instr;
+	nir_def *r = nullptr;
+	if (in->type == nir_instr_type_load_const || in->type == nir_instr_type_undef) {
+		r = d;
+	} else if (in->type == nir_instr_type_alu) {
+		nir_alu_instr *a = nir_instr_as_alu(in);
+		unsigned n = nir_op_infos[a->op].num_inputs;
+		std::vector<nir_def *> src(n);
+		bool same = true;
+		for (unsigned i = 0; i < n; i++) {
+			src[i] = shifted(b, a->src[i].src.ssa, offset, done);
+			if (!src[i])
+				return nullptr;
+			same &= src[i] == a->src[i].src.ssa;
+		}
+		if (same) {
+			r = d;
+		} else {
+			nir_alu_instr *c = nir_alu_instr_clone(b->shader, a);
+			for (unsigned i = 0; i < n; i++)
+				c->src[i].src = nir_src_for_ssa(src[i]);
+			nir_builder_instr_insert(b, &c->instr);
+			r = &c->def;
+		}
+	} else if (in->type == nir_instr_type_intrinsic) {
+		nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+		if (i->intrinsic == nir_intrinsic_load_ubo) {
+			for (unsigned k = 0; k < 2; k++)
+				if (shifted(b, i->src[k].ssa, offset, done) != i->src[k].ssa)
+					return nullptr;
+			r = d;
+		} else if (i->intrinsic == nir_intrinsic_load_interpolated_input) {
+			nir_intrinsic_instr *bary = nir_instr_as_intrinsic(i->src[0].ssa->parent_instr);
+			if (bary->intrinsic != nir_intrinsic_load_barycentric_pixel || !nir_src_is_const(i->src[1]))
+				return nullptr;
+			nir_intrinsic_instr *at = nir_intrinsic_instr_create(b->shader, nir_intrinsic_load_barycentric_at_offset);
+			at->src[0] = nir_src_for_ssa(offset);
+			nir_intrinsic_set_interp_mode(at, nir_intrinsic_interp_mode(bary));
+			nir_def_init(&at->instr, &at->def, 2, 32);
+			nir_builder_instr_insert(b, &at->instr);
+			nir_instr *c = nir_instr_clone(b->shader, &i->instr);
+			nir_intrinsic_instr *ci = nir_instr_as_intrinsic(c);
+			ci->src[0] = nir_src_for_ssa(&at->def);
+			nir_builder_instr_insert(b, c);
+			r = &ci->def;
+		}
+	}
+	if (r)
+		done[d] = r;
+	return r;
+}
+
+static unsigned reevaluate_derivatives(nir_shader *s)
+{
+	unsigned left = 0;
+	nir_foreach_function_impl(impl, s) {
+		nir_builder b = nir_builder_create(impl);
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr_safe(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic)
+					continue;
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				bool x = in->intrinsic == nir_intrinsic_ddx;
+				if (!x && in->intrinsic != nir_intrinsic_ddy)
+					continue;
+				b.cursor = nir_before_instr(instr);
+				std::map<nir_def *, nir_def *> done;
+				nir_def *v = shifted(&b, in->src[0].ssa, nir_imm_vec2(&b, x ? 1 : 0, x ? 0 : 1), done);
+				if (!v) {
+					left++;
+					continue;
+				}
+				nir_def_replace(&in->def, nir_fsub(&b, v, in->src[0].ssa));
+			}
+		}
+		nir_progress(true, impl, nir_metadata_control_flow);
+	}
+	return left;
+}
+
 /* Self-test pair for the driver (tools/dreamlte/metal/test): "@test_vs"
  * takes float2 position (attribute 0) and float2 texcoord (attribute 1),
  * scales the position by constant buffer 0's first float and passes the
@@ -1997,6 +2108,19 @@ static nir_shader *test_shader(int mode)
 		    nir_imm_int(&b, 0));
 		s8_image_store(&b, nir_imm_int(&b, 1), coord, k, nir_type_float32);
 		nir_store_var(&b, test_var(b.shader, nir_var_shader_out, "color", glsl_vec4_type(), FRAG_RESULT_DATA0), k, 0xf);
+		return b.shader;
+	}
+	if (mode == 5) {
+		/* "@test_ddx": |d texcoord| per pixel times 32 in red (u along x)
+		 * and green (v along y); 0.25 in blue */
+		nir_variable *in = test_var(b.shader, nir_var_shader_in, "tc", glsl_vec_type(2), VARYING_SLOT_VAR0);
+		in->data.interpolation = INTERP_MODE_SMOOTH;
+		nir_def *tc = nir_load_var(&b, in);
+		nir_def *dx = nir_fabs(&b, nir_ddx(&b, nir_channel(&b, tc, 0)));
+		nir_def *dy = nir_fabs(&b, nir_ddy(&b, nir_channel(&b, tc, 1)));
+		nir_store_var(&b, test_var(b.shader, nir_var_shader_out, "color", glsl_vec4_type(), FRAG_RESULT_DATA0),
+		    nir_vec4(&b, nir_fmul_imm(&b, dx, 32), nir_fmul_imm(&b, dy, 32), nir_imm_float(&b, 0.25),
+		    nir_imm_float(&b, 1)), 0xf);
 		return b.shader;
 	}
 	if (mode == 2 || mode == 3) {
@@ -2131,6 +2255,7 @@ int main(int argc, char **argv)
 	std::vector<std::string> varyings;
 	std::vector<ConstantValue> consts;
 	bool dump = false, dynamic = false;
+	int deriv = 0;
 	for (int i = 4; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "-v" && i + 1 < argc) {
@@ -2154,6 +2279,8 @@ int main(int argc, char **argv)
 			dynamic = true;
 		} else if (a == "-F") {
 			fold_mode = true;
+		} else if (a == "-g" && i + 1 < argc) {
+			deriv = atoi(argv[++i]);
 		}
 	}
 	glsl_type_singleton_init_or_ref();
@@ -2171,9 +2298,9 @@ int main(int argc, char **argv)
 		/* the driver's frame shader for MTLLoadActionLoad (lib = unused) */
 		stage = MESA_SHADER_FRAGMENT;
 		s = preload_shader();
-	} else if (fname == "@test_vs" || fname == "@test_fs" || fname == "@test_fs16" || fname == "@test_fbf" || fname == "@test_imgw") {
+	} else if (fname == "@test_vs" || fname == "@test_fs" || fname == "@test_fs16" || fname == "@test_fbf" || fname == "@test_imgw" || fname == "@test_ddx") {
 		stage = fname == "@test_vs" ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
-		s = test_shader(fname == "@test_vs" ? 0 : fname == "@test_fs" ? 1 : fname == "@test_fs16" ? 2 : fname == "@test_fbf" ? 3 : 4);
+		s = test_shader(fname == "@test_vs" ? 0 : fname == "@test_fs" ? 1 : fname == "@test_fs16" ? 2 : fname == "@test_fbf" ? 3 : fname == "@test_imgw" ? 4 : 5);
 		writes_images = fname == "@test_imgw";
 	} else {
 		MetallibFunction *fn = nullptr;
@@ -2219,6 +2346,16 @@ int main(int argc, char **argv)
 		NIR_PASS(_, s, pan_nir_lower_static_noperspective, 0);
 	NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_sysvals, nir_metadata_control_flow, nullptr);
 	NIR_PASS(_, s, nir_shader_instructions_pass, lower_txs, nir_metadata_control_flow, nullptr);
+	if (unsigned nd = stage == MESA_SHADER_FRAGMENT ? count_derivatives(s) : 0) {
+		unsigned left = 0;
+		bi_s8_clper_mask_lane = deriv == 1;
+		if (deriv == 2) {
+			left = reevaluate_derivatives(s);
+			NIR_PASS(_, s, nir_opt_cse);
+			NIR_PASS(_, s, nir_opt_dce);
+		}
+		fprintf(stderr, "air2nir: derivatives: %u, %u left\n", nd, left);
+	}
 	/* Resource counts follow the highest index used. */
 	unsigned ntex = 0, nsamp = 0, nubo = 0;
 	nir_foreach_function_impl(impl, s) {

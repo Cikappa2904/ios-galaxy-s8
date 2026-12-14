@@ -100,14 +100,14 @@ def main():
         if preload:
             todo.append({'name': '@preload'})   # the driver's render target reload shader
             # the driver's self-test draws (s8d_selftest)
-            todo += [{'name': n} for n in ('@test_vs', '@test_fs', '@test_fs16', '@test_fbf', '@test_imgw')]
+            todo += [{'name': n} for n in ('@test_vs', '@test_fs', '@test_fs16', '@test_fbf', '@test_imgw', '@test_ddx')]
         have = {f['name'] for f in funcs}
         for fn, key in spec:
             if fn in have:
                 todo.append({'name': f'{fn}@{key_hash(key):016x}', 'function': fn, 'key': key})
 
-        def build(f):
-            o = os.path.join(tmp, f['name'] + '.s8sh')
+        def build(f, deriv=0):
+            o = os.path.join(tmp, f'{f["name"]}.{deriv}.s8sh')
             if 'key' in f:
                 consts = []
                 for kv in f['key'].split(';'):
@@ -116,13 +116,26 @@ def main():
                 cmd = [air2nir, lib, f['function'], o, '-D', '-F'] + consts + ['-v', table]
             else:
                 cmd = [air2nir, lib, f['name'], o, '-D', '-v', table]
+            if deriv:
+                cmd += ['-g', str(deriv)]
             r = subprocess.run(cmd, capture_output=True, text=True)
             msg = [l for l in r.stderr.splitlines() if 'unsupported' in l or 'error' in l.lower()
                    or 'air2nir: fail' in l]
             ok = r.returncode == 0 and os.path.exists(o)
-            return f['name'], (open(o, 'rb').read() if ok else None), r.returncode, msg, r.stderr
+            name = f['name'] + (f'#{deriv}' if deriv else '')
+            return name, (open(o, 'rb').read() if ok else None), r.returncode, msg, r.stderr
 
-        results = list(ThreadPoolExecutor(jobs).map(build, todo))
+        pool = ThreadPoolExecutor(jobs)
+        results = list(pool.map(build, todo))
+        # Shaders with derivatives also as NAME#1 and NAME#2 (air2nir -g): the
+        # driver's self-test picks the kind that works on the GPU.
+        for n in (1, 2):
+            again = [f for f, r in zip(todo, results[:len(todo)]) if 'air2nir: derivatives:' in r[4]]
+            for r in pool.map(lambda f: build(f, n), again):
+                left = re.search(r'derivatives: (\d+), (\d+) left', r[4])
+                if left and left.group(2) != '0':
+                    print(f'{r[0]}: {left.group(2)} of {left.group(1)} derivatives as before')
+                results.append(r)
     good = [(n, b) for n, b, *_ in results if b is not None]
     for n, b, rc, msg, err in results:
         if b is None:

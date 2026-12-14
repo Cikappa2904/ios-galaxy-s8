@@ -282,6 +282,7 @@ static struct {
 	struct s8_arena pipelines;      /* per-pipeline constant memory */
 	unsigned core_id_range, threads_per_core;
 	uint32_t tiler_features;
+	unsigned deriv;                 /* shaders with derivatives: 0 as they are, else NAME#deriv (self-test) */
 	bool full_copy;                 /* boot-arg s8fullcopy=1: 64 KiB buffer copies, as before */
 	bool intersect;                 /* reload only tiles with primitives (self-test, s8isect=0) */
 	bool canaries;                  /* measure the tiler heap use (s8diag=1) */
@@ -433,9 +434,23 @@ static struct s8_shader *s8_shader_find(const char *name, bool quiet)
 	return NULL;
 }
 
+/* NAME, or the kind of it whose derivatives work on this GPU (s8_deriv_test;
+ * only shaders that use derivatives have NAME#1 and NAME#2). */
+static struct s8_shader *s8_shader_kind(const char *name, bool quiet)
+{
+	if (name != NULL && s8g.deriv != 0) {
+		char kind[64];
+		snprintf(kind, sizeof(kind), "%.60s#%u", name, s8g.deriv);
+		struct s8_shader *s = s8_shader_find(kind, true);
+		if (s != NULL)
+			return s;
+	}
+	return s8_shader_find(name, quiet);
+}
+
 static struct s8_shader *s8_shader(const char *name)
 {
-	return s8_shader_find(name, false);
+	return s8_shader_kind(name, false);
 }
 
 /*
@@ -450,7 +465,7 @@ static struct s8_shader *s8_shader_for(const char *name, const char *constants, 
 	if (name != NULL && constants != NULL && constants[0] && !s8g.no_spec) {
 		char key[64];
 		snprintf(key, sizeof(key), "%.40s@%016llx", name, (unsigned long long)s8d_key_hash(constants));
-		struct s8_shader *s = s8_shader_find(key, true);
+		struct s8_shader *s = s8_shader_kind(key, true);
 		if (s != NULL) {
 			*spec = true;
 			return s;
@@ -2828,6 +2843,79 @@ static void s8_preload_bench(s8_mem *rt, s8_mem *vb, s8_mem *ib, struct s8d_pipe
 }
 #endif
 
+#ifndef S8_TEST
+/*
+ * Derivatives (fwidth: the edge of CoreAnimation's rounded corners). Boot
+ * mem60 drew them as if the neighbouring pixel always read 0. "@test_ddx"
+ * writes |du/dx| * 32 and |dv/dy| * 32, 0.5 on this 64x64 quad: 80 or 7f.
+ * Takes the first kind that is right on all pixels; boot-arg s8deriv=N
+ * forces one.
+ */
+static void s8_deriv_test(s8_mem *rt, s8_mem *vb)
+{
+	enum { W = 64, H = 64 };
+	static const float one[4] = { 1, 1, 1, 1 };
+	static const char *const name[3] = { "@test_ddx", "@test_ddx#1", "@test_ddx#2" };
+	static const unsigned order[3] = { 0, 2, 1 };
+	const double zero[4] = { 0, 0, 0, 0 };
+	unsigned bad[3] = { ~0u, ~0u, ~0u };
+	uint32_t seen[3] = { 0, 0, 0 };
+	s8g.deriv = 0;
+	for (unsigned k = 0; k < 3; k++) {
+		struct s8d_pipeline_desc d;
+		memset(&d, 0, sizeof(d));
+		d.vs_name = "@test_vs";
+		d.fs_name = name[k];
+		d.vs_constants = d.fs_constants = "";
+		d.color_format = 80;
+		d.write_mask = 0xf;
+		d.attribs[0] = (struct s8d_vertex_attrib){ 29, 0, 0 };
+		d.attribs[1] = (struct s8d_vertex_attrib){ 29, 8, 0 };
+		d.layouts[0] = (struct s8d_vertex_layout){ 16, 1, 1 };
+		struct s8d_pipeline *pl = s8d_pipeline_new(&d, 9020 + k);
+		struct s8d_cmdbuf *cb = pl ? calloc(1, sizeof(*cb)) : NULL;
+		if (cb == NULL)
+			continue;
+		cb->current = -1;
+		struct s8d_texture target = { rt->gpu, W, H, W * 4, 80 };
+		int pass = s8d_pass_begin(cb, &target, 2, zero);
+		s8d_set_pipeline(cb, pl);
+		s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, vb->gpu, vb->cpu, 64);
+		s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, one, sizeof(one));
+		s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
+		s8d_set_viewport(cb, 0, 0, W, H, 0, 1);
+		s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
+		s8d_pass_end(cb);
+		int r = pass >= 0 ? s8d_pass_execute(cb, pass) : -1;
+		s8d_cmdbuf_free(cb);
+		s8d_pipeline_free(pl);
+		static uint32_t px[W * H];
+		memcpy(px, rt->cpu, sizeof(px));
+		seen[k] = px[20 * W + 40];
+		bad[k] = 0;
+		for (unsigned i = 0; i < W * H; i++) {
+			int red = (px[i] >> 16) & 0xff, green = (px[i] >> 8) & 0xff;
+			bad[k] += r != 0 || red < 0x7c || red > 0x84 || green < 0x7c || green > 0x84;
+		}
+	}
+	unsigned pick = 2;              /* never worked: the one without lane exchange */
+	for (unsigned k = 0; k < 3; k++)
+		if (bad[order[k]] == 0) {
+			pick = order[k];
+			break;
+		}
+	for (unsigned k = 0; k < 3; k++) {
+		char arg[16];
+		snprintf(arg, sizeof(arg), "s8deriv=%u", k);
+		if (s8_bootarg(arg))
+			pick = k;
+	}
+	s8g.deriv = pick;
+	s8_log("MTL selftest derivatives: bad %u/%u/%u of 4096, %08x %08x %08x (ff808040) -> kind %u", bad[0], bad[1],
+	    bad[2], seen[0], seen[1], seen[2], pick);
+}
+#endif
+
 static void s8d_selftest(void)
 {
 #ifndef S8_TEST
@@ -2919,6 +3007,7 @@ static void s8d_selftest(void)
 		    t[i].expect);
 	}
 	s8_log("MTL selftest: %u of %u OK", good, (unsigned)(sizeof(t) / sizeof(t[0])));
+	s8_deriv_test(&rt, &vb);
 	for (unsigned i = 0; i < 3; i++)
 		s8d_pipeline_free(pl[i]);
 

@@ -1,0 +1,26 @@
+pan/bi: optional CLPER_OLD lane number without replicated bytes
+
+For air2nir -g 1 (derivatives on the Mali-G71, see air2nir.cpp).
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -1964,12 +1964,19 @@
+  * Older Bifrost hardware has a limited CLPER instruction. Add a safe helper
+  * that uses the hardware functionality if available and lowers otherwise.
+  */
++int bi_s8_clper_mask_lane;
++
+ static bi_index
+ bi_clper(bi_builder *b, bi_index s0, bi_index s1, enum bi_lane_op lop)
+ {
+    if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+       if (lop == BI_LANE_OP_XOR) {
+          bi_index lane_id = bi_fau(BIR_FAU_LANE_ID, false);
++         if (bi_s8_clper_mask_lane) {
++            /* a plain 0..3 as lane number, no replicated bytes */
++            lane_id = bi_lshift_and_i32(b, lane_id, bi_imm_u32(3), bi_imm_u8(0));
++            s1 = bi_imm_u32(s1.value & 0xff);
++         }
+          s1 = bi_lshift_xor_i32(b, lane_id, s1, bi_imm_u8(0));
+       } else {
+          assert(lop == BI_LANE_OP_NONE);
