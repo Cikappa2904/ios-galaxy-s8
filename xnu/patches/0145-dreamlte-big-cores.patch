@@ -1,0 +1,37 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -99,6 +99,9 @@
+ #include <kern/restartable.h>
+ #include <kern/sched.h>
+ #include <kern/sched_prim.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ #include <kern/sfi.h>
+ #include <kern/syscall_subr.h>
+ #include <kern/task.h>
+@@ -5055,6 +5058,24 @@
+ 		}
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++	/*
++	 * Galaxy S8: cpu0-3 are Cortex-A53s, cpu4-7 the much faster Mongoose
++	 * cores, in one pset; the search below takes the lowest idle CPU, an A53.
++	 * User initiated, UI, render and kernel threads (base priority from 32)
++	 * wake on an idle Mongoose, the others on an idle A53; on the last
++	 * processor if it is one of those. With none idle nothing changes.
++	 */
++	{
++		cpumap_t s8_idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
++		    (thread->base_pri >= 32 ? 0xf0ULL : 0x0fULL);
++		if (s8_idle != 0 && (processor == PROCESSOR_NULL || processor->processor_set != pset ||
++		    !bit_test(s8_idle, processor->cpu_id))) {
++			processor = processor_array[lsb_first(s8_idle)];
++		}
++	}
++#endif
++
+ 	/*
+ 	 * At this point, we may have a processor hint, and we may have
+ 	 * an initial starting pset. If the hint is not in the pset, or
