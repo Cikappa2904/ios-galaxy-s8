@@ -244,6 +244,8 @@ static unsigned s8_diag_lines, s8_diag_n;
 
 static BOOL s8_diag(void)
 {
+	if (!s8_diag_enabled())
+		return NO;
 	uint64_t now = s8_now_ns();
 	if (s8_diag_next == 0)
 		s8_diag_next = now + 30000000000ULL;
@@ -333,7 +335,7 @@ static void s8_shot(S8Texture *t)
 	static unsigned taken[2];
 	static const unsigned at[] = { 61, 121, 181 };   /* with the diagnostic windows */
 	static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-	if (t == nil || t->_cpu == NULL || t->_width < 1000 || t->_height < 2000 || s8_format_bpp(t->_format) != 4)
+	if (!s8_diag_enabled() || t == nil || t->_cpu == NULL || t->_width < 1000 || t->_height < 2000 || s8_format_bpp(t->_format) != 4)
 		return;
 	unsigned slot = t->_format == 554 ? 0 : 1;
 	if (taken[slot] >= sizeof(at) / sizeof(at[0]))
@@ -378,7 +380,10 @@ void s8_shadow_refresh(void);
 {
 	unsigned draws = 0, clears = 0, blits = 0, gpu = 0;
 	/* copied textures again, with what was written since they were bound */
+	uint64_t p0 = s8_now_ns();
 	s8_shadow_refresh();
+	uint64_t p1 = s8_now_ns();
+	s8_perf.shadow_ns += p1 - p0;
 	/* and the CPU buffer data copied while draws were encoded: whether it
 	 * changed since is the test of boot diag5's empty Settings frames */
 	{
@@ -386,6 +391,8 @@ void s8_shadow_refresh(void);
 		static uint64_t tot_copies, tot_changed;
 		unsigned copies, changed;
 		s8d_cmdbuf_refresh(_draw, &copies, &changed);
+		s8_perf.late_ns += s8_now_ns() - p1;
+		s8_perf.late += copies;
 		tot_copies += copies;
 		tot_changed += changed;
 		frames++;
@@ -399,7 +406,7 @@ void s8_shadow_refresh(void);
 	static uint64_t app_next;
 	static unsigned app_n;
 	unsigned app = 0;
-	if (_npasses >= 12 && app_n < 10 && s8_now_ns() >= app_next) {
+	if (s8_diag_enabled() && _npasses >= 12 && app_n < 10 && s8_now_ns() >= app_next) {
 		app = 100 + ++app_n;
 		app_next = s8_now_ns() + 10000000000ULL;
 		s8_log("MTL app frame %u: %u passes, A/B mode %d", app, _npasses, s8d_cmdbuf_mode(_draw));
@@ -422,7 +429,7 @@ void s8_shadow_refresh(void);
 				 * passes, centre and lower left */
 				S8Texture *tg = p->target;
 				static unsigned probed;
-				if (tg != nil && tg->_cpu != NULL && tg->_rowBytes && tg->_width >= 1000 &&
+				if (s8_diag_enabled() && tg != nil && tg->_cpu != NULL && tg->_rowBytes && tg->_width >= 1000 &&
 				    s8_format_bpp(tg->_format) == 4 && probed++ < 80) {
 					s8_surface_sync(tg);
 					uint32_t a, b;
@@ -437,11 +444,15 @@ void s8_shadow_refresh(void);
 				clears++;
 			}
 		} else if (p->kind == 2) {
+			uint64_t b0 = s8_now_ns();
 			S8Buffer *s = p->src, *d = p->dst;
 			if (s->_mem.cpu != NULL && d->_mem.cpu != NULL)
 				memcpy((uint8_t *)d->_mem.cpu + p->dstOff, (uint8_t *)s->_mem.cpu + p->srcOff, p->size);
+			s8_perf.blit_ns += s8_now_ns() - b0;
+			s8_perf.blits++;
 			blits++;
 		} else if (p->kind == 3) {
+			uint64_t b0 = s8_now_ns();
 			S8Texture *s = p->src, *d = p->dst;
 			unsigned bpp = s8_format_bpp(s->_format);
 			s8_surface_sync(s);
@@ -451,6 +462,8 @@ void s8_shadow_refresh(void);
 					memcpy(d->_cpu + (p->dO.y + y) * d->_rowBytes + p->dO.x * bpp,
 					    s->_cpu + (p->so.y + y) * s->_rowBytes + p->so.x * bpp, p->sz.width * bpp);
 			s8_surface_sync(d);
+			s8_perf.blit_ns += s8_now_ns() - b0;
+			s8_perf.blits++;
 			blits++;
 		}
 	}

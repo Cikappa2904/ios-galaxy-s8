@@ -65,7 +65,41 @@ void s8_perf_tick(void)
 	    p.passes, p.full, p.preload, (unsigned long long)(p.vt_ns / 1000000), (unsigned long long)(p.frag_ns / 1000000));
 	s8_log("MTL perf %s maps %u (%u flushed) %llu ms, copies %llu KiB", getprogname(), p.maps, p.flushes,
 	    (unsigned long long)(p.map_ns / 1000000), (unsigned long long)(p.copy_bytes >> 10));
+	s8_log("MTL perf %s late %u %llu KiB %llu ms, shadow %llu KiB %llu ms, blits %u %llu ms", getprogname(), p.late,
+	    (unsigned long long)(p.late_bytes >> 10), (unsigned long long)(p.late_ns / 1000000),
+	    (unsigned long long)(p.shadow_bytes >> 10), (unsigned long long)(p.shadow_ns / 1000000), p.blits,
+	    (unsigned long long)(p.blit_ns / 1000000));
+	s8_log("MTL perf %s encode %u draws %llu ms, %u copies %llu KiB (was %llu)", getprogname(), p.draws,
+	    (unsigned long long)(p.draw_ns / 1000000), p.enc, (unsigned long long)(p.enc_bytes >> 10),
+	    (unsigned long long)(p.enc_full_bytes >> 10));
 	since = now;
+}
+
+int sysctlbyname(const char *, void *, size_t *, void *, size_t);
+char *strstr(const char *, const char *);
+
+int s8_bootarg(const char *arg)
+{
+	static char args[1024];
+	static int state;
+	if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 0) {
+		char a[1024] = "";
+		size_t len = sizeof(a) - 1;
+		if (sysctlbyname("kern.bootargs", a, &len, (void *)0, 0) != 0)
+			a[0] = 0;
+		for (unsigned i = 0; i < sizeof(args) - 1; i++)
+			args[i] = a[i];         /* same bytes from every thread */
+		__atomic_store_n(&state, 1, __ATOMIC_RELEASE);
+	}
+	return strstr(args, arg) != (void *)0;
+}
+
+int s8_diag_enabled(void)
+{
+	static int on = -1;
+	if (on < 0)
+		on = s8_bootarg("s8diag=1");
+	return on;
 }
 
 /* ---- stand-in for messages not implemented yet ---- */

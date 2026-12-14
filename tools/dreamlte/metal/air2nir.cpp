@@ -654,6 +654,7 @@ struct ArgInfo {
 	int address_space = -1;
 	bool perspective = true, flat = false, centroid = false, unused = false;
 	int render_target = -1;
+	int buffer_size = -1;           /* air.buffer_size: passed by reference */
 };
 
 static std::vector<ArgInfo> parse_args(MDNode *list, bool outputs)
@@ -690,6 +691,8 @@ static std::vector<ArgInfo> parse_args(MDNode *list, bool outputs)
 				i += 2;
 			} else if (k == "air.address_space") {
 				a.address_space = int_at(++i);
+			} else if (k == "air.buffer_size") {
+				a.buffer_size = int_at(++i);
 			} else if (k == "air.render_target") {
 				a.kind = k.str();
 				a.render_target = int_at(i + 1);
@@ -706,7 +709,7 @@ static std::vector<ArgInfo> parse_args(MDNode *list, bool outputs)
 			} else if (k == "air.arg_unused") {
 				a.unused = true;
 			} else if (k == "air.arg_type_name" || k == "air.arg_name" || k == "air.arg_type_size" ||
-			    k == "air.arg_type_align_size" || k == "air.buffer_size" || k == "air.struct_type_info" ||
+			    k == "air.arg_type_align_size" || k == "air.struct_type_info" ||
 			    k == "air.raster_order_group") {
 				i++;
 			} else if (k.starts_with("air.") && a.kind.empty() && k != "air.read" && k != "air.write" &&
@@ -735,6 +738,7 @@ public:
 	std::vector<std::string> unsupported;
 	bool writes_images = false;
 	std::vector<uint8_t> constant_data;     /* UBO S8_UBO_DATA */
+	std::map<unsigned, uint32_t> ubo_arg_size;      /* declared sizes, ~0: none (ubo_bounds) */
 
 private:
 	Module &m;
@@ -1087,6 +1091,8 @@ nir_shader *Translator::run()
 		} else if (a.kind == "air.buffer") {
 			if (a.location >= S8_UBO_DATA)
 				unsupported.push_back("buffer index " + std::to_string(a.location) + " (reserved UBO)");
+			uint32_t &declared = ubo_arg_size[a.location];
+			declared = MAX2(declared, a.buffer_size > 0 ? (uint32_t)a.buffer_size : ~0u);
 			if (a.address_space == 2)
 				vals[&arg] = { nir_imm_int64(&b, (uint64_t)a.location << 32) };
 			else
@@ -2067,6 +2073,51 @@ static nir_shader *test_shader(int mode)
  *   constant tables (UBO S8_UBO_DATA), u32 tls_size (thread local storage
  *   per thread), u32 writes_point_size, binary bytes.
  * FUNCTION "@preload" builds the driver's render target reload shader. */
+/*
+ * Bytes of each Metal buffer (UBO 0..27) the shader can read, for the
+ * driver's copies of unaligned ranges (s8_ubo_table): the end of the highest
+ * load when every offset is constant (rounded up to 16 and one more vec4:
+ * the back end may widen a load), else the argument's declared size
+ * (air.buffer_size), else ~0 = unknown. 0: never read.
+ */
+static std::vector<uint32_t> ubo_bounds(nir_shader *s, const std::map<unsigned, uint32_t> &declared)
+{
+	std::vector<uint32_t> r(S8_UBO_DATA, 0);
+	auto unknown = [&](unsigned i) {
+		auto d = declared.find(i);
+		r[i] = d == declared.end() || d->second > 65536 ? ~0u : MAX2(r[i], ALIGN_POT(d->second, 16) + 16);
+	};
+	nir_foreach_function_impl(impl, s) {
+		nir_foreach_block(block, impl) {
+			nir_foreach_instr(instr, block) {
+				if (instr->type != nir_instr_type_intrinsic)
+					continue;
+				nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+				if (in->intrinsic != nir_intrinsic_load_ubo)
+					continue;
+				if (!nir_src_is_const(in->src[0])) {
+					/* a buffer chosen at run time (pointer phis of the
+					 * generic shaders): any buffer argument */
+					for (auto &d : declared)
+						if (d.first < S8_UBO_DATA)
+							unknown(d.first);
+					continue;
+				}
+				uint64_t i = nir_src_as_uint(in->src[0]);
+				if (i >= S8_UBO_DATA || r[i] == ~0u)
+					continue;
+				if (!nir_src_is_const(in->src[1])) {
+					unknown(i);
+					continue;
+				}
+				uint64_t end = nir_src_as_uint(in->src[1]) + in->def.num_components * (in->def.bit_size / 8);
+				r[i] = end > 65536 ? ~0u : MAX2(r[i], (uint32_t)ALIGN_POT(end, 16) + 16);
+			}
+		}
+	}
+	return r;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 4) {
@@ -2115,6 +2166,7 @@ int main(int argc, char **argv)
 	std::vector<uint8_t> constant_data;
 	std::vector<std::string> unsupported;
 	bool writes_images = false;
+	std::map<unsigned, uint32_t> ubo_arg_size;
 	if (fname == "@preload") {
 		/* the driver's frame shader for MTLLoadActionLoad (lib = unused) */
 		stage = MESA_SHADER_FRAGMENT;
@@ -2151,6 +2203,7 @@ int main(int argc, char **argv)
 		constant_data = tr.constant_data;
 		unsupported = tr.unsupported;
 		writes_images = tr.writes_images;
+		ubo_arg_size = tr.ubo_arg_size;
 		for (auto &u : unsupported)
 			fprintf(stderr, "air2nir: unsupported: %s\n", u.c_str());
 	}
@@ -2202,6 +2255,7 @@ int main(int argc, char **argv)
 	NIR_PASS(_, s, nir_lower_bit_size, s8_lower16, nullptr);
 	NIR_PASS(_, s, nir_opt_algebraic);
 	NIR_PASS(_, s, nir_opt_dce);
+	std::vector<uint32_t> ubo_bytes = ubo_bounds(s, ubo_arg_size);
 	pan_shader_compile(s, &inputs, &binary, &info);
 	if (stage == MESA_SHADER_VERTEX) {
 		/* Attribute L is table entry L, with holes; pan_shader.c counts
@@ -2307,6 +2361,10 @@ int main(int argc, char **argv)
 		fail("cannot write " + out);
 	fwrite(w.data(), 4, w.size(), o);
 	fwrite(binary.data, 1, binary.size, o);
+	/* trailer, ignored by older drivers: "UBSZ", 28 x u32 (ubo_bounds) */
+	uint32_t magic = 0x5a534255;
+	fwrite(&magic, 4, 1, o);
+	fwrite(ubo_bytes.data(), 4, ubo_bytes.size(), o);
 	fclose(o);
 	return unsupported.empty() ? 0 : 3;
 }

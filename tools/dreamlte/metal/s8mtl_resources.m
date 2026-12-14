@@ -429,7 +429,10 @@ void s8_shadow_refresh(void)
 	for (unsigned i = 0; i < s8_nshadows; i++) {
 		S8Texture *t = s8_shadows[i].t;
 		if (t->_shadow.cpu != NULL && t->_cpu != NULL && s8_shadows[i].size <= t->_shadowSize)
+		{
 			memcpy(t->_shadow.cpu, t->_cpu, s8_shadows[i].size);
+			s8_perf.shadow_bytes += s8_shadows[i].size;
+		}
 		[t release];
 	}
 	s8_nshadows = 0;

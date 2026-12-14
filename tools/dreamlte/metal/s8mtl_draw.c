@@ -261,6 +261,7 @@ struct s8_shader {
 	uint32_t writes_psiz;
 	uint64_t code_gpu;
 	uint32_t code_size;
+	uint32_t ubo_bytes[S8_UBO_DATA];        /* bytes read of each buffer, ~0 unknown (air2nir ubo_bounds) */
 	int bad;                        /* failed to parse or upload */
 };
 
@@ -281,6 +282,9 @@ static struct {
 	struct s8_arena pipelines;      /* per-pipeline constant memory */
 	unsigned core_id_range, threads_per_core;
 	uint32_t tiler_features;
+	bool full_copy;                 /* boot-arg s8fullcopy=1: 64 KiB buffer copies, as before */
+	bool intersect;                 /* reload only tiles with primitives (self-test, s8isect=0) */
+	bool canaries;                  /* measure the tiler heap use (s8diag=1) */
 	bool no_spec;                   /* boot-arg s8spec=0: generic shaders only */
 	bool idx_copy;                  /* boot-arg s8idxcopy=1: indices copied into the arena */
 	bool raw_rt_ok;                 /* RAW render targets (RGBA16F) proven by the self-test */
@@ -376,6 +380,11 @@ static int s8_parse_shader(struct s8_shader *s, const uint8_t *b, uint32_t size)
 	if (short_read)
 		return -1;
 	NEED(s->code_size);
+	for (unsigned i = 0; i < S8_UBO_DATA; i++)
+		s->ubo_bytes[i] = ~0u;
+	const uint8_t *tr = p + s->code_size;
+	if ((size_t)(end - tr) >= 4 + sizeof(s->ubo_bytes) && rd32(tr) == 0x5a534255 /* "UBSZ" */)
+		memcpy(s->ubo_bytes, tr + 4, sizeof(s->ubo_bytes));
 	s8_mem code, cdata;
 	/* Bifrost fetches instructions in 128-byte clauses: pad the end. */
 	if (s8_mem_alloc(&code, s->code_size + 256, 128) != 0)
@@ -471,6 +480,8 @@ int s8d_init(void)
 	}
 	/* s8spec=0: never use the cache's specialisations (s8_shader_for) */
 	s8g.no_spec = strstr(args, "s8spec=0") != NULL;
+	s8g.full_copy = strstr(args, "s8fullcopy=1") != NULL;
+	s8g.canaries = s8_diag_enabled();
 	if (s8g.no_spec)
 		s8_log("MTL draw: specialised shaders off (s8spec=0)");
 	s8g.idx_copy = strstr(args, "s8idxcopy=1") != NULL;
@@ -487,6 +498,7 @@ int s8d_init(void)
 	}
 #else
 	s8g.heap_size = 32u << 20;
+	s8g.intersect = getenv("S8_TEST_INTERSECT") != NULL;
 #endif
 	struct s8mali_info info = { 0 };
 	if (s8_fd() < 0 || ioctl(s8_fd(), S8MALI_INFO, &info) != 0 || !info.ready) {
@@ -1409,6 +1421,7 @@ void s8d_cmdbuf_refresh(struct s8d_cmdbuf *cb, unsigned *copies, unsigned *chang
 		struct s8_late *l = &cb->late[i];
 		(*copies)++;
 		memcpy(l->dst, l->src, l->len);
+		s8_perf.late_bytes += l->len;
 	}
 }
 
@@ -1777,13 +1790,25 @@ static uint64_t s8_ubo_table(struct s8d_cmdbuf *cb, struct s8_stage_state *s, co
 			size = MIN2(s->buffers[i].length, 65536);
 			/* UBO pointers must be 16-byte aligned; Metal buffer offsets
 			 * need only be 4 (boot 52: a bound offset tripped the pack
-			 * assertion and aborted backboardd). Copy such a range. */
+			 * assertion and aborted backboardd). Copy such a range, but
+			 * only what the shader can read: CoreAnimation suballocates
+			 * its uniforms (4 to 176 bytes) from large ring buffers, so
+			 * the length is the rest of the ring, and these are reads of
+			 * uncached memory, here and again at the commit. */
+			uint64_t full = size;
+			if ((ptr & 15) && sh->ubo_bytes[i] != ~0u && !s8g.full_copy)
+				size = MIN2(size, sh->ubo_bytes[i]);
+			if (size == 0)
+				ptr = 0;                /* bound, never read: the null range below */
 			if ((ptr & 15) && s->buffers[i].cpu != NULL && size) {
 				struct s8_ptr c = s8_alloc(&cb->arena, size, 16);
 				if (c.cpu != NULL) {
 					memcpy(c.cpu, s->buffers[i].cpu, size);
 					ptr = c.gpu;
 					s8_late_note(cb, c.cpu, s->buffers[i].cpu, size);
+					s8_perf.enc++;
+					s8_perf.enc_bytes += size;
+					s8_perf.enc_full_bytes += full;
 				}
 			}
 			if (ptr & 15) {
@@ -1830,6 +1855,9 @@ static void s8_gpu_visible(struct s8d_cmdbuf *cb, struct s8_binding *b)
 	memcpy(p.cpu, b->cpu, b->length);
 	b->gpu = p.gpu;
 	s8_late_note(cb, p.cpu, b->cpu, b->length);
+	s8_perf.enc++;
+	s8_perf.enc_bytes += b->length;
+	s8_perf.enc_full_bytes += b->length;
 }
 
 static uint64_t s8_viewport(struct s8d_cmdbuf *cb, struct s8_pass *p, float sysval[8])
@@ -1963,7 +1991,7 @@ static int s8_attributes(struct s8d_cmdbuf *cb, struct s8d_pipeline *pl, unsigne
 	return 0;
 }
 
-void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned count,
+static void s8_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned count,
     unsigned instances, unsigned index_size, uint64_t index_gpu, const void *index_cpu)
 {
 	static unsigned logged;
@@ -2299,6 +2327,15 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	p->draws++;
 }
 
+void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned count,
+    unsigned instances, unsigned index_size, uint64_t index_gpu, const void *index_cpu)
+{
+	uint64_t t0 = s8_now_ns();
+	s8_draw(cb, prim, start, count, instances, index_size, index_gpu, index_cpu);
+	s8_perf.draw_ns += s8_now_ns() - t0;
+	s8_perf.draws++;
+}
+
 /* ---- execution ---- */
 
 static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass_draws,
@@ -2575,7 +2612,11 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 
 	bool preload = p->load == 1 && s8_preload(cb, p) == 0;
 	pan_section_pack(p->fbd.cpu, FRAMEBUFFER, PARAMETERS, cfg) {
-		cfg.pre_frame_0 = preload ? MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS : MALI_PRE_POST_FRAME_SHADER_MODE_NEVER;
+		/* INTERSECT: tiles without primitives are neither reloaded nor
+		 * written (clean writes are off for load 1, so Mesa's TSIX-2033
+		 * case does not apply); a hint the hardware may ignore. */
+		cfg.pre_frame_0 = !preload ? MALI_PRE_POST_FRAME_SHADER_MODE_NEVER :
+		    s8g.intersect ? MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT : MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS;
 		cfg.pre_frame_1 = MALI_PRE_POST_FRAME_SHADER_MODE_NEVER;
 		cfg.post_frame = MALI_PRE_POST_FRAME_SHADER_MODE_NEVER;
 		cfg.sample_locations = s8g.sample_positions;
@@ -2628,10 +2669,10 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 
 	/* canaries at every MiB of the tiler heap: after the pass, the highest
 	 * one overwritten tells how much of it the tiler used */
-	volatile uint32_t *hc = (volatile uint32_t *)s8g.tiler_heap.cpu;
+	volatile uint32_t *hc = s8g.canaries ? (volatile uint32_t *)s8g.tiler_heap.cpu : NULL;
 	unsigned heap_mb = S8_TILER_HEAP >> 20;
-	if ((s8g.stress_heapclear || s8w.heapclr) && p->draws && hc != NULL)
-		memset((void *)hc, 0, 1u << 20);
+	if ((s8g.stress_heapclear || s8w.heapclr) && p->draws)
+		memset(s8g.tiler_heap.cpu, 0, 1u << 20);
 	if (p->draws && hc != NULL)
 		for (unsigned k = 1; k < heap_mb; k++)
 			hc[(k << 20) / 4] = 0x5838c0deu ^ k;
@@ -2707,6 +2748,79 @@ static bool s8_half_close(uint16_t h, float want)
 		v = -v;
 	return v > want - 0.004f && v < want + 0.004f;
 }
+
+#ifndef S8_TEST
+/*
+ * Full-screen load passes that draw one 1320x16 quad, reloading every tile
+ * (ALWAYS) and only those with primitives (INTERSECT): time of each, and
+ * whether INTERSECT keeps the rest of a touched tile and the untouched
+ * tiles. It is used for iOS only if every pixel is right. Also the cost of
+ * reading GPU memory from the CPU, 64 KiB as the old uniform copies did.
+ */
+static void s8_preload_bench(s8_mem *rt, s8_mem *vb, s8_mem *ib, struct s8d_pipeline *pl, const struct s8d_texture *white)
+{
+	enum { W = 1440, H = 2960, Q = 60, Y0 = 8 + 24 * Q, N = 4 };
+	static const float one[4] = { 1, 1, 1, 1 };
+	static const uint32_t fill = 0xff336699u;
+	struct s8d_sampler smp = { .normalized = 1 };
+	struct s8d_texture tgt = { rt->gpu, W, H, W * 4, 80 };
+	uint64_t best[2] = { ~0ull, ~0ull };
+	unsigned bad[2] = { 0, 0 };
+	const double zero[4] = { 0, 0, 0, 0 };
+	for (unsigned m = 0; m < 2; m++) {
+		s8g.intersect = m == 1;
+		for (unsigned it = 0; it < N; it++) {
+			uint32_t *px = rt->cpu;
+			for (unsigned k = 0; k < W * H; k++)
+				px[k] = fill;
+			struct s8d_cmdbuf *cb = calloc(1, sizeof(*cb));
+			if (cb == NULL)
+				break;
+			cb->current = -1;
+			int pass = s8d_pass_begin(cb, &tgt, 1, zero);
+			s8d_set_viewport(cb, 0, 0, W, H, 0, 1);
+			s8d_set_pipeline(cb, pl);
+			s8d_set_buffer(cb, S8D_STAGE_VERTEX, 1, vb->gpu + Q * 64, (uint8_t *)vb->cpu + Q * 64, 64);
+			s8d_set_bytes(cb, S8D_STAGE_VERTEX, 0, one, sizeof(one));
+			s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, one, sizeof(one));
+			s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, white);
+			s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+			s8d_draw(cb, 3, 0, 6, 1, 2, ib->gpu, ib->cpu);
+			s8d_pass_end(cb);
+			uint64_t f0 = s8_perf.frag_ns;
+			bool ok = pass >= 0 && s8d_pass_execute(cb, pass) == 0;
+			uint64_t ns = s8_perf.frag_ns - f0;
+			s8d_cmdbuf_free(cb);
+			if (ok)
+				best[m] = MIN2(best[m], ns);
+			else
+				bad[m] += 1000;
+			/* every 7th pixel of every 5th row, copied out in rows */
+			static uint32_t row[W];
+			for (unsigned y = 0; y < H; y += 5) {
+				memcpy(row, px + y * W, sizeof(row));
+				for (unsigned x = 0; x < W; x += 7) {
+					if ((x >= 58 && x <= 62) || (x >= 1378 && x <= 1382))
+						continue;       /* the quad's edges */
+					bool in = y >= Y0 && y < Y0 + 16 && x >= 60 && x < 1380;
+					bad[m] += row[x] != (in ? 0xffffffffu : fill);
+				}
+			}
+		}
+	}
+	s8g.intersect = bad[1] == 0 && bad[0] == 0 && !s8_bootarg("s8isect=0");
+	s8_log("MTL preload bench: always %llu us (%u bad), intersect %llu us (%u bad) -> intersect %s",
+	    (unsigned long long)(best[0] / 1000), bad[0], (unsigned long long)(best[1] / 1000), bad[1],
+	    s8g.intersect ? "on" : "off");
+	static uint8_t cached[65536];
+	uint64_t t0 = s8_now_ns();
+	for (unsigned k = 0; k < 8; k++) {
+		memcpy(cached, (uint8_t *)rt->cpu + k * 65536, sizeof(cached));
+		__asm__ volatile("" ::: "memory");
+	}
+	s8_log("MTL uncached read: 64 KiB in %llu us", (unsigned long long)((s8_now_ns() - t0) / 8000));
+}
+#endif
 
 static void s8d_selftest(void)
 {
@@ -3102,6 +3216,7 @@ static void s8d_selftest(void)
 				case 6: s8w.ips1 = true; break;
 				case 7: s8w.nopf = true; break;
 				}
+				s8_preload_bench(&srt, &svb, &sib, ps, &white);
 				s8_log("MTL stress: workaround %s for iOS (it lost %u, none lost %u)", cname[best], score[best], score[0]);
 				s8_mem_free(&svb2);
 			}

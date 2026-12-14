@@ -25,7 +25,16 @@ uint64_t s8_now_ns(void);
  * mappings with and without the CPU cache flush, texel copies). */
 struct s8_perf {
 	uint64_t exec_ns, vt_ns, frag_ns, map_ns, copy_bytes;
-	unsigned cbs, passes, full, preload, maps, flushes;
+	/* inside exec: late copies, texture shadows, CPU blits */
+	uint64_t late_ns, late_bytes, shadow_ns, shadow_bytes, blit_ns;
+	/* while encoding: buffer copies for draws, with the bytes the old 64 KiB
+	 * rule would have copied, and the time spent in s8d_draw */
+	uint64_t enc_bytes, enc_full_bytes, draw_ns;
+	unsigned cbs, passes, full, preload, maps, flushes, late, blits, enc, draws;
 };
 extern struct s8_perf s8_perf;
 void s8_perf_tick(void);
+/* boot-arg NAME ("s8diag=1") present; reads the boot-args once. */
+int s8_bootarg(const char *arg);
+/* Diagnostics of the glitch hunt (pictures, probes, snapshots): s8diag=1. */
+int s8_diag_enabled(void);
