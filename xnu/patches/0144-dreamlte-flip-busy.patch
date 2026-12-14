@@ -1,0 +1,527 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -221,6 +221,13 @@
+ static void s8gpu_init(void);
+ static void s8gpu_publish_metal(IOService *provider);
+ 
++#if defined(DREAMLTE)
++/* two panel buffers, see sweet_fb_flip_test */
++static uintptr_t sweet_fb_buf2;                 /* kernel mapping of the second buffer */
++static int sweet_fb_flip = -1;                  /* -1 not tested yet, 0 off, 1 on */
++static unsigned sweet_fb_front;                 /* buffer on the panel: 0 or 1 */
++#endif
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -342,7 +349,12 @@
+ 		IOLockUnlock(fb->fLock);
+ 		if (step <= 6) {
+ 			for (uint32_t y = 0; y < fb->fHeight; y++) {
+-				volatile uint32_t *row = (volatile uint32_t *)(fb->fPixels + (uint64_t)y * fb->fRowBytes);
++#if defined(DREAMLTE)
++				uintptr_t shown = sweet_fb_flip > 0 && sweet_fb_front ? sweet_fb_buf2 : fb->fPixels;
++#else
++				uintptr_t shown = fb->fPixels;
++#endif
++				volatile uint32_t *row = (volatile uint32_t *)(shown + (uint64_t)y * fb->fRowBytes);
+ 				for (uint32_t x = 0; x < fb->fWidth; x++) {
+ 					row[x] = step < 6 ? (row[x] >> 1) & 0x7f7f7f7f : 0;
+ 				}
+@@ -443,6 +455,122 @@
+ 	uint32_t v = *trig & ~((1u << 0) | (1u << 4));
+ 	*trig = v | (enable ? (1u << 0) : (1u << 4));
+ }
++
++/*
++ * Boot-arg sweetfb_flip=1. Masking the trigger during the copy costs every
++ * other TE: copy (5.5 ms) and the DECON's transfer of a frame do not fit in
++ * one 16.7 ms period, so no boot got past 30 frames/s (boot turbo: 28 fps,
++ * flat, with CPU and GPU both faster). Two panel buffers instead: draw into
++ * the one not shown, at any time, then point IDMA_G0 at it; the DECON takes
++ * the new base at the next frame start (SHADOW_REG_UPDATE_REQ 0x60 clears).
++ * The second buffer follows S-Boot's in the memory that Samsung's device
++ * tree gives to the camera (0xc0400000-0xce800000, ordinary RAM).
++ *
++ * The loader's flip test (boot 28) saw no change, perhaps because it moved
++ * from black to black. So: a self-test at the first frame with the DECON's
++ * output CRC; the old way stays unless the CRC follows the base address.
++ * 2 = flip whatever the test says.
++ */
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++#define SWEET_FB_BUF2_PA        0xcd100000UL
++#define SWEET_FB_IDMA0_PA       0x128b1000UL
++#define SWEET_FB_REQ_ALL        ((1u << 31) | 0x3fu)
++static vm_offset_t sweet_fb_idma;
++static const uint32_t sweet_fb_buf_pa[2] = { (uint32_t)A5_FB_PHYS, (uint32_t)SWEET_FB_BUF2_PA };
++
++/* The last flip was taken (the other buffer is free); false after 50 ms. */
++static bool
++sweet_fb_latched(void)
++{
++	volatile uint32_t *req = (volatile uint32_t *)(sweet_fb_decon + 0x60);
++	for (int i = 0; i < 100; i++) {
++		if ((*req & SWEET_FB_REQ_ALL) == 0) {
++			return true;
++		}
++		if (i < 4) {
++			IODelay(100);
++		} else {
++			IOSleep(1);
++		}
++	}
++	return false;
++}
++
++static void
++sweet_fb_show(unsigned buf)
++{
++	volatile uint32_t *req = (volatile uint32_t *)(sweet_fb_decon + 0x60);
++	__builtin_arm_dsb(0xf);
++	*(volatile uint32_t *)(sweet_fb_idma + 0x40) = sweet_fb_buf_pa[buf];
++	__builtin_arm_dsb(0xf);
++	*req |= SWEET_FB_REQ_ALL;
++	sweet_fb_front = buf;
++}
++
++/* CRC of the DECON's output over whole frames (CRC_CONTROL 0x288, CRC_DATA 0x280). */
++static uint32_t
++sweet_fb_crc(void)
++{
++	volatile uint32_t *ctl = (volatile uint32_t *)(sweet_fb_decon + 0x288);
++	*ctl &= ~1u;
++	sweet_fb_wait_frame_done();
++	*ctl |= 1u;
++	for (int i = 0; i < 3; i++) {
++		sweet_fb_wait_frame_done();
++	}
++	return *(volatile uint32_t *)(sweet_fb_decon + 0x280);
++}
++
++static void
++sweet_fb_pattern(uintptr_t pixels, uint32_t bpr, uint32_t w, uint32_t h)
++{
++	for (uint32_t y = 0; y < h; y++) {
++		volatile uint32_t *row = (volatile uint32_t *)(pixels + (uint64_t)y * bpr);
++		for (uint32_t x = 0; x < w; x++) {
++			row[x] = 0xff000000u | (((x * 7 + y * 13) * 0x010305u) & 0x3f3f3fu);
++		}
++	}
++}
++
++/* Under fPresentLock, before the first frame. */
++static void
++sweet_fb_flip_test(uintptr_t pixels, uint32_t bpr, uint32_t w, uint32_t h)
++{
++	uint32_t want = 0;
++	sweet_fb_flip = 0;
++	if (!PE_parse_boot_argn("sweetfb_flip", &want, sizeof(want)) || want == 0) {
++		return;
++	}
++	sweet_fb_wait_frame_done();             /* maps the DECON */
++	sweet_fb_idma = ml_io_map(SWEET_FB_IDMA0_PA, 0x1000);
++	sweet_fb_buf2 = (uintptr_t)ml_io_map_wcomb(SWEET_FB_BUF2_PA, (bpr * h + 4095) & ~4095u);
++	if (sweet_fb_decon == 0 || sweet_fb_idma == 0 || sweet_fb_buf2 == 0 ||
++	    *(volatile uint32_t *)(sweet_fb_idma + 0x40) != sweet_fb_buf_pa[0]) {
++		IOLog("SWEET FB: flip: cannot map, or IDMA_G0 does not read the panel buffer\n");
++		return;
++	}
++	sweet_fb_trigger(true);
++	sweet_fb_pattern(sweet_fb_buf2, bpr, w, h);
++	uint32_t a0 = sweet_fb_crc(), a1 = sweet_fb_crc();
++	sweet_fb_show(1);
++	bool l1 = sweet_fb_latched();
++	uint32_t b0 = sweet_fb_crc(), b1 = sweet_fb_crc();
++	sweet_fb_show(0);
++	bool l2 = sweet_fb_latched();
++	uint32_t a2 = sweet_fb_crc();
++	bool ok = l1 && l2 && a0 == a1 && b0 == b1 && a0 != b0 && a2 == a0;
++	uint32_t c = a2;
++	if (!ok) {
++		/* Does the CRC see the picture at all? (the next frame covers it) */
++		sweet_fb_pattern(pixels, bpr, w, h);
++		__builtin_arm_dsb(0xf);
++		c = sweet_fb_crc();
++	}
++	sweet_fb_flip = ok || want == 2;
++	IOLog("SWEET FB: flip test: first %x %x, second %x %x, first again %x, latched %d %d -> %s; CRC %s\n",
++	    a0, a1, b0, b1, a2, l1, l2, sweet_fb_flip ? "flip on" : "flip off",
++	    ok || c != a2 ? "sees the picture" : "blind");
++}
+ #endif
+ 
+ #if defined(DREAMLTE)
+@@ -1078,11 +1206,14 @@
+ 	uint32_t gpu_id;                /* GPU_ID, 0x60a00001 on the S8 */
+ 	uint32_t shader_present;        /* SHADER_PRESENT low word */
+ 	uint32_t tiler_features;        /* TILER_FEATURES */
+-	uint32_t ready;                 /* 1: powered, AS0 on */
++	uint32_t ready;                 /* S8MALI_READY_* */
+ 	uint64_t heap_base, heap_size;  /* GPU memory pool (physical) */
+ 	uint64_t heap_free;
+ };
+ 
++#define S8MALI_READY            1       /* powered, AS0 on */
++#define S8MALI_READY_BUSY       2       /* S8MALI_MAP_BUSY/DONE and 40 surface windows */
++
+ struct s8mali_alloc {
+ 	uint64_t size;                  /* in: bytes (rounded to 64 KiB) */
+ 	uint64_t gpu_va;                /* out */
+@@ -1114,6 +1245,8 @@
+ 	uint32_t bytes_per_row, pixel_format;
+ };
+ #define S8MALI_MAP_FLUSH        1       /* clean+invalidate the CPU caches first */
++#define S8MALI_MAP_BUSY         2       /* only: GPU work for the surface is queued, the panel waits */
++#define S8MALI_MAP_DONE         4       /* only: that work is done (one per BUSY) */
+ 
+ struct s8mali_log {
+ 	char text[120];                 /* NUL-terminated; printed as "S8 MALI| ..." */
+@@ -1162,8 +1295,9 @@
+ #define S8GPU_AS0               0x2400
+ #define S8GPU_PT_PA             (S8_BLIT_BASE_PA + 0x10000)     /* page-table pool */
+ #define S8GPU_PT_PAGES          1024                            /* 4 MiB pool */
+-#define S8GPU_SLOTS             16
++#define S8GPU_SLOTS             40      /* 16 tables each at most, of the 1024 in the pool */
+ #define S8GPU_SLOT_VA           0x100000000ULL
++#define S8_BLIT_TARGET          0x1a0   /* u64 in the blob: RGB render target base */
+ #define S8GPU_SLOT_SIZE         0x2000000ULL                    /* 32 MiB */
+ #define S8GPU_PANEL_PA          0xcc000000ULL
+ #define S8GPU_PANEL_SIZE        (5760ULL * 2960)
+@@ -1186,8 +1320,19 @@
+ 	IOMemoryDescriptor *md;                 /* not retained: identity only */
+ 	uint32_t id;
+ 	uint64_t len;
++	uint64_t used;                          /* s8gpu_slot_clock of the last use */
+ } s8gpu_slot[S8GPU_SLOTS];
+-static unsigned s8gpu_slot_next;
++static uint64_t s8gpu_slot_clock;
++/* The slot table has its own lock: a program may look its surfaces up for
++ * the next frame while a job of this one runs under s8gpu_lock. Order:
++ * s8gpu_lock, then s8gpu_slot_lock. */
++static IOLock *s8gpu_slot_lock;
++/* Surfaces with GPU work queued by programs (S8MALI_MAP_BUSY/DONE): the
++ * panel waits for them. */
++#define S8GPU_BUSY              32
++static IOLock *s8gpu_busy_lock;
++static struct { uint32_t id, count; int client; } s8gpu_busy[S8GPU_BUSY];
++static uint32_t s8gpu_busy_late;
+ static IOLock *s8gpu_lock;                      /* one job chain at a time */
+ static uint8_t s8gpu_heap_used[S8GPU_HEAP_UNITS];
+ static struct {
+@@ -1298,6 +1443,8 @@
+ 		IOLog("S8 GPU: no Mali-G71 (GPU_ID 0x%x)\n", s8gpu_regs ? s8gpu_rd(0x000) : 0);
+ 		return;
+ 	}
++	s8gpu_slot_lock = IOLockAlloc();
++	s8gpu_busy_lock = IOLockAlloc();
+ 	s8gpu_lock = IOLockAlloc();
+ 	for (unsigned i = 0; i < S8GPU_ALLOCS; i++) {
+ 		s8gpu_alloc[i].client = -1;
+@@ -1325,7 +1472,8 @@
+ 	}
+ 	s8gpu_pt_used = 1;                              /* page 0: level 0 */
+ 	bool mapped = s8gpu_map(S8_BLIT_BASE_PA, S8_BLIT_BASE_PA, S8_BLIT_SIZE) &&
+-	    s8gpu_map(S8GPU_PANEL_PA, S8GPU_PANEL_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
++	    s8gpu_map(S8GPU_PANEL_PA, S8GPU_PANEL_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL) &&
++	    s8gpu_map(SWEET_FB_BUF2_PA, SWEET_FB_BUF2_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
+ 	__builtin_arm_dsb(0xf);
+ 	s8gpu_wr(S8GPU_AS0 + 0x00, (uint32_t)S8GPU_PT_PA);     /* AS_TRANSTAB */
+ 	s8gpu_wr(S8GPU_AS0 + 0x04, (uint32_t)(S8GPU_PT_PA >> 32));
+@@ -1347,7 +1495,25 @@
+ 	    s8gpu_ready ? "GPU present on" : "CPU present", S8_BLIT_BASE_PA);
+ }
+ 
+-/* GPU address of a surface's bytes, mapping it into a slot if needed. */
++/* GPU address of a surface's bytes if it is in a slot, else 0. */
++static uint64_t
++s8gpu_surface_find(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len)
++{
++	uint64_t first = off & ~4095ULL, span = ((off + len + 4095) & ~4095ULL) - first, va = 0;
++	IOLockLock(s8gpu_slot_lock);
++	for (unsigned i = 0; i < S8GPU_SLOTS; i++) {
++		if (s8gpu_slot[i].md == md && s8gpu_slot[i].id == id && s8gpu_slot[i].len >= span) {
++			s8gpu_slot[i].used = ++s8gpu_slot_clock;
++			va = S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE + (off - first);
++			break;
++		}
++	}
++	IOLockUnlock(s8gpu_slot_lock);
++	return va;
++}
++
++/* The same, mapping it into the slot unused for longest; under s8gpu_lock
++ * (no job runs). */
+ static uint64_t
+ s8gpu_surface_va(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uint64_t len)
+ {
+@@ -1355,14 +1521,21 @@
+ 	if (span > S8GPU_SLOT_SIZE) {
+ 		return 0;
+ 	}
+-	for (unsigned i = 0; i < S8GPU_SLOTS; i++) {
+-		if (s8gpu_slot[i].md == md && s8gpu_slot[i].id == id && s8gpu_slot[i].len >= span) {
+-			return S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE + (off - first);
++	uint64_t have = s8gpu_surface_find(md, id, off, len);
++	if (have != 0) {
++		return have;
++	}
++	IOLockLock(s8gpu_slot_lock);
++	unsigned i = 0;
++	for (unsigned k = 1; k < S8GPU_SLOTS; k++) {
++		if (s8gpu_slot[k].used < s8gpu_slot[i].used) {
++			i = k;
+ 		}
+ 	}
+-	unsigned i = s8gpu_slot_next++ % S8GPU_SLOTS;
+-	uint64_t va = S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE;
+ 	s8gpu_slot[i].md = NULL;
++	s8gpu_slot[i].used = ++s8gpu_slot_clock;
++	IOLockUnlock(s8gpu_slot_lock);
++	uint64_t va = S8GPU_SLOT_VA + i * S8GPU_SLOT_SIZE;
+ 	for (uint64_t o = 0; o < span; o += 4096) {
+ 		IOByteCount seg = 0;
+ 		addr64_t pa = md->getPhysicalSegment(first + o, &seg, kIOMemoryMapperNone);
+@@ -1372,14 +1545,70 @@
+ 		}
+ 	}
+ 	s8gpu_flush_tlb();
++	IOLockLock(s8gpu_slot_lock);
+ 	s8gpu_slot[i].md = md;
+ 	s8gpu_slot[i].id = id;
+ 	s8gpu_slot[i].len = span;
++	IOLockUnlock(s8gpu_slot_lock);
+ 	IOLog("S8 GPU: surface %u mapped in slot %u (%llu KiB, %u table pages)\n",
+ 	    id, i, (unsigned long long)(span >> 10), s8gpu_pt_used);
+ 	return va + (off - first);
+ }
+ 
++static void
++s8gpu_busy_add(int client, uint32_t id, int n)
++{
++	IOLockLock(s8gpu_busy_lock);
++	unsigned slot = S8GPU_BUSY;
++	for (unsigned i = 0; i < S8GPU_BUSY; i++) {
++		if (s8gpu_busy[i].count != 0 && s8gpu_busy[i].id == id && s8gpu_busy[i].client == client) {
++			slot = i;
++			break;
++		}
++		if (s8gpu_busy[i].count == 0 && n > 0 && slot == S8GPU_BUSY) {
++			slot = i;
++		}
++	}
++	if (slot < S8GPU_BUSY) {
++		if (n > 0) {
++			s8gpu_busy[slot].id = id;
++			s8gpu_busy[slot].client = client;
++			s8gpu_busy[slot].count++;
++		} else if (--s8gpu_busy[slot].count == 0) {
++			IOLockWakeup(s8gpu_busy_lock, s8gpu_busy, false);
++		}
++	}
++	IOLockUnlock(s8gpu_busy_lock);
++}
++
++/* Until no program has GPU work queued for the surface, 250 ms at most. */
++static void
++s8gpu_busy_wait(uint32_t id)
++{
++	if (id == 0 || s8gpu_busy_lock == NULL) {
++		return;
++	}
++	AbsoluteTime deadline;
++	clock_interval_to_deadline(250, kMillisecondScale, (uint64_t *)&deadline);
++	IOLockLock(s8gpu_busy_lock);
++	for (;;) {
++		bool busy = false;
++		for (unsigned i = 0; i < S8GPU_BUSY; i++) {
++			busy |= s8gpu_busy[i].count != 0 && s8gpu_busy[i].id == id;
++		}
++		if (!busy) {
++			break;
++		}
++		if (IOLockSleepDeadline(s8gpu_busy_lock, s8gpu_busy, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++			if (s8gpu_busy_late++ < 20) {
++				IOLog("S8 GPU: surface %u still busy after 250 ms, shown as it is\n", id);
++			}
++			break;
++		}
++	}
++	IOLockUnlock(s8gpu_busy_lock);
++}
++
+ /* One frame: surface (w x h, bpr) stretched over the panel by the GPU. */
+ static bool
+ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_t kva,
+@@ -1401,6 +1630,8 @@
+ 		memcpy(&v, s8_blit_blob + S8_BLIT_JOB + i * 4, 4);
+ 		s8gpu_blob[(S8_BLIT_JOB / 4) + i] = v;
+ 	}
++	/* render target address: the buffer that is not on the panel */
++	s8gpu_blob[S8_BLIT_TARGET / 4] = sweet_fb_buf_pa[sweet_fb_flip > 0 ? sweet_fb_front ^ 1 : 0];
+ 	s8gpu_blob[S8_BLIT_TEX_SIZE / 4] = (w - 1) | ((h - 1) << 16);
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4] = (uint32_t)pa;
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4 + 1] = (uint32_t)(pa >> 32);
+@@ -1622,8 +1853,12 @@
+ }
+ 
+ static int
+-s8gpu_user_map_surface(struct s8mali_map_surface *m)
++s8gpu_user_map_surface(int client, struct s8mali_map_surface *m)
+ {
++	if (m->flags & (S8MALI_MAP_BUSY | S8MALI_MAP_DONE)) {
++		s8gpu_busy_add(client, m->id, m->flags & S8MALI_MAP_BUSY ? 1 : -1);
++		return 0;
++	}
+ 	SweetSurface *s = sweet_surface_copy(m->id);
+ 	if (s == NULL) {
+ 		return ENOENT;
+@@ -1640,7 +1875,12 @@
+ 				flush_dcache((vm_offset_t)(kva + m->offset), (unsigned)size, 0);
+ 			}
+ 		}
+-		m->gpu_va = s8gpu_surface_va(s->memory, s->id, m->offset, size);
++		m->gpu_va = s8gpu_surface_find(s->memory, s->id, m->offset, size);
++		if (m->gpu_va == 0) {
++			IOLockLock(s8gpu_lock);
++			m->gpu_va = s8gpu_surface_va(s->memory, s->id, m->offset, size);
++			IOLockUnlock(s8gpu_lock);
++		}
+ 		m->width = s->width;
+ 		m->height = s->height;
+ 		m->bytes_per_row = s->bytesPerRow;
+@@ -1660,6 +1900,16 @@
+ 		return ENODEV;
+ 	}
+ 	int err = 0;
++	/* These do not touch the GPU: not behind a running job. */
++	if (cmd == S8MALI_MAP_SURFACE) {
++		return s8gpu_ready ? s8gpu_user_map_surface(client, (struct s8mali_map_surface *)data) : ENODEV;
++	}
++	if (cmd == S8MALI_LOG) {
++		struct s8mali_log *l = (struct s8mali_log *)data;
++		l->text[sizeof(l->text) - 1] = 0;
++		IOLog("S8 MALI| %s\n", l->text);
++		return 0;
++	}
+ 	IOLockLock(s8gpu_lock);
+ 	switch (cmd) {
+ 	case S8MALI_INFO: {
+@@ -1667,7 +1917,7 @@
+ 		i->gpu_id = s8gpu_rd(0x000);
+ 		i->shader_present = s8gpu_shaders;
+ 		i->tiler_features = s8gpu_rd(0x00c);
+-		i->ready = s8gpu_ready;
++		i->ready = s8gpu_ready ? S8MALI_READY | S8MALI_READY_BUSY : 0;
+ 		i->heap_base = S8GPU_HEAP_PA;
+ 		i->heap_size = S8GPU_HEAP_SIZE;
+ 		i->heap_free = s8gpu_heap_free_bytes();
+@@ -1695,15 +1945,6 @@
+ 			((struct s8mali_submit *)data)->result = 3;
+ 		}
+ 		break;
+-	case S8MALI_MAP_SURFACE:
+-		err = s8gpu_ready ? s8gpu_user_map_surface((struct s8mali_map_surface *)data) : ENODEV;
+-		break;
+-	case S8MALI_LOG: {
+-		struct s8mali_log *l = (struct s8mali_log *)data;
+-		l->text[sizeof(l->text) - 1] = 0;
+-		IOLog("S8 MALI| %s\n", l->text);
+-		break;
+-	}
+ 	default:
+ 		err = ENOTTY;
+ 	}
+@@ -1717,6 +1958,14 @@
+ 	if (s8gpu_lock == NULL) {
+ 		return;
+ 	}
++	IOLockLock(s8gpu_busy_lock);
++	for (unsigned i = 0; i < S8GPU_BUSY; i++) {
++		if (s8gpu_busy[i].client == client) {
++			s8gpu_busy[i].count = 0;
++		}
++	}
++	IOLockWakeup(s8gpu_busy_lock, s8gpu_busy, false);
++	IOLockUnlock(s8gpu_busy_lock);
+ 	IOLockLock(s8gpu_lock);
+ 	unsigned n = 0;
+ 	for (unsigned i = 0; i < S8GPU_ALLOCS; i++) {
+@@ -1829,11 +2078,29 @@
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	uint64_t t_wait = mach_absolute_time();
++#if defined(DREAMLTE)
++	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
++		if (mask & (1u << layer)) {
++			s8gpu_busy_wait(get32(rec, 0x54 + 4 * layer));
++		}
++	}
++#endif
+ 	IOLockLock(fPresentLock);
++	uintptr_t pixels = fPixels;             /* the buffer drawn into */
+ #if defined(DREAMLTE)
+ 	uint64_t t0 = mach_absolute_time();
+-	sweet_fb_wait_frame_done();
+-	sweet_fb_trigger(false);
++	if (sweet_fb_flip < 0) {
++		sweet_fb_flip_test(fPixels, fRowBytes, fWidth, fHeight);
++	}
++	const bool flip = sweet_fb_flip > 0;
++	bool drawn = false;
++	if (flip) {
++		sweet_fb_latched();
++		pixels = sweet_fb_front ? fPixels : sweet_fb_buf2;
++	} else {
++		sweet_fb_wait_frame_done();
++		sweet_fb_trigger(false);
++	}
+ 	uint64_t t1 = mach_absolute_time();
+ #endif
+ 	uint64_t t_start = mach_absolute_time();
+@@ -1912,9 +2179,11 @@
+ 				    s8gpu_present(s->memory, s->id, s->offset, src + s->offset, s->bytesPerRow,
+ 				    (uint32_t)w, (uint32_t)h)) {
+ 					s->release();
++					drawn = true;
+ 					continue;
+ 				}
+-				sweet_fb_scaled_copy(fPixels, fRowBytes, fWidth, fHeight, fLogicalW, fLogicalH,
++				drawn = true;
++				sweet_fb_scaled_copy(pixels, fRowBytes, fWidth, fHeight, fLogicalW, fLogicalH,
+ 				    src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4,
+ 				    s->bytesPerRow, dx, dy, w, h);
+ 			}
+@@ -1969,6 +2238,7 @@
+ 			if (s8gpu_present(s->memory, s->id, s->offset, src + s->offset, s->bytesPerRow,
+ 			    (uint32_t)w, (uint32_t)h)) {
+ 				s->release();
++				drawn = true;
+ 				continue;
+ 			}
+ 		} else if (s8gpu_ready && s8gpu_skips++ < 8) {
+@@ -1977,8 +2247,11 @@
+ 		}
+ #endif
+ 		if (src != 0 && bpe == 4) {
++#if defined(DREAMLTE)
++			drawn = true;
++#endif
+ 			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
++				memcpy((void *)(pixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+ 				    (size_t)w * 4);
+ 			}
+@@ -1986,7 +2259,11 @@
+ 		s->release();
+ 	}
+ #if defined(DREAMLTE)
+-	sweet_fb_trigger(true);
++	if (!flip) {
++		sweet_fb_trigger(true);
++	} else if (drawn) {
++		sweet_fb_show(sweet_fb_front ^ 1);
++	}
+ 	sweet_fb_stat(t0, t1, mach_absolute_time());
+ #endif
+ 	/* S8 timing: copy cost and present rate, every 60 presents (26 MHz timebase) */
