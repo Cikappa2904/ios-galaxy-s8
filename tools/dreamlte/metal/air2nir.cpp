@@ -1968,7 +1968,9 @@ static uint32_t regfmt(nir_alu_type t)
  * the driver's self-test picks one that works (-g N):
  *   1: CLPER with the lane number masked to 0..3 (mesa-patches/0002);
  *   2: no lane exchange: the expression is evaluated again with its varyings
- *      interpolated one pixel away.
+ *      interpolated half a pixel away. Not one: the hardware stops at 7/16
+ *      (boot corners: 1 gave 0.4375 of the derivative; 0 and 1 above read 0
+ *      from the neighbours on all 4096 pixels of the self-test).
  */
 extern "C" int bi_s8_clper_mask_lane;
 
@@ -2059,12 +2061,12 @@ static unsigned reevaluate_derivatives(nir_shader *s)
 					continue;
 				b.cursor = nir_before_instr(instr);
 				std::map<nir_def *, nir_def *> done;
-				nir_def *v = shifted(&b, in->src[0].ssa, nir_imm_vec2(&b, x ? 1 : 0, x ? 0 : 1), done);
+				nir_def *v = shifted(&b, in->src[0].ssa, nir_imm_vec2(&b, x ? -0.5 : 0, x ? 0 : -0.5), done);
 				if (!v) {
 					left++;
 					continue;
 				}
-				nir_def_replace(&in->def, nir_fsub(&b, v, in->src[0].ssa));
+				nir_def_replace(&in->def, nir_fmul_imm(&b, nir_fsub(&b, in->src[0].ssa, v), 2));
 			}
 		}
 		nir_progress(true, impl, nir_metadata_control_flow);
