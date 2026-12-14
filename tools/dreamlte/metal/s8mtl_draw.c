@@ -490,7 +490,11 @@ int s8d_init(void)
 	{
 		const char *getprogname(void);
 		const char *pn = getprogname();
-		unsigned mb = pn != NULL && strcmp(pn, "backboardd") == 0 ? 128 : 32;
+		unsigned mb = pn != NULL && strcmp(pn, "backboardd") == 0 ? 32 : 16;
+		/* The GPU memory of all programs is 256 MiB. 128 MiB here left
+		 * full-screen textures without memory (S8+ boot "bounds": 53
+		 * failed allocations, sampled as the null texture), while the
+		 * canaries never saw more than 2 MiB used by a pass. */
 		const char *h = strstr(args, "s8heap=");
 		if (h != NULL && atoi(h + 7) >= 8 && atoi(h + 7) <= 256)
 			mb = atoi(h + 7);
@@ -2813,12 +2817,14 @@ static void s8_preload_bench(s8_mem *rt, s8_mem *vb, s8_mem *ib, struct s8d_pipe
 	    (unsigned long long)(best[0] / 1000), bad[0], (unsigned long long)(best[1] / 1000), bad[1],
 	    s8g.intersect ? "on" : "off");
 	static uint8_t cached[65536];
+	uint32_t sum = 0;
 	uint64_t t0 = s8_now_ns();
 	for (unsigned k = 0; k < 8; k++) {
 		memcpy(cached, (uint8_t *)rt->cpu + k * 65536, sizeof(cached));
-		__asm__ volatile("" ::: "memory");
+		__asm__ volatile("" :: "r"(cached) : "memory");
+		sum += cached[k * 977];
 	}
-	s8_log("MTL uncached read: 64 KiB in %llu us", (unsigned long long)((s8_now_ns() - t0) / 8000));
+	s8_log("MTL uncached read: 64 KiB in %llu us (%x)", (unsigned long long)((s8_now_ns() - t0) / 8000), sum);
 }
 #endif
 

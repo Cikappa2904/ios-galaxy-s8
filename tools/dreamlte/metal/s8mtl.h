@@ -205,6 +205,7 @@ struct s8_pass {
 	struct s8_pass *_passes;
 	unsigned _npasses, _cap;
 	struct s8d_cmdbuf *_draw;
+	uint64_t _born;                 /* creation time (MTL perf) */
 }
 - (unsigned)s8_newPass;
 - (struct s8_pass *)s8_pass:(unsigned)index;

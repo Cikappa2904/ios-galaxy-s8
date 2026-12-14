@@ -39,6 +39,8 @@ static void s8_complete(void *ctx)
 	free(c);
 }
 
+static uint64_t s8_last_end;
+
 @implementation S8CommandQueue
 
 - (instancetype)initWithS8Device:(id)device
@@ -58,8 +60,10 @@ S8_FORWARDING
 - (id)commandBuffer
 {
 	S8CommandBuffer *cb = [[S8CommandBuffer alloc] initWithQueue:self retainedReferences:YES];
-	if (cb != nil)
+	if (cb != nil) {
 		cb->_s8device = _s8device;
+		cb->_born = s8_now_ns();
+	}
 	return [cb autorelease];
 }
 
@@ -87,6 +91,12 @@ S8_FORWARDING
 		[cb s8_execute];
 		uint64_t end = s8_now_ns();
 		s8_perf.exec_ns += end - start;
+		s8_perf.open_ns += start - cb->_born;
+		if (s8_last_end != 0 && cb->_born > s8_last_end && cb->_born - s8_last_end < 100000000ull) {
+			s8_perf.gap_ns += cb->_born - s8_last_end;
+			s8_perf.gaps++;
+		}
+		s8_last_end = end;
 		s8_perf.cbs++;
 		s8_perf_tick();
 		s8d_exec_unlock();

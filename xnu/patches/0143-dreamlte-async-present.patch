@@ -1,0 +1,115 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -125,6 +125,8 @@
+ 	IOLock       *fPresentLock;   /* one panel copy at a time */
+ 	uint64_t      fLastPresent;   /* mach_absolute_time of the last copy */
+ 	uint64_t      fMinGap;        /* 1/hz in timebase ticks */
++	bool          fAsync;         /* boot-arg sweetfb_async=1: presentLoop copies */
++	bool          fPresenting;    /* presentLoop is copying a frame */
+ 	bool          fScale;         /* sweetfb_scale: canvas stretched to the panel */
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -132,6 +134,7 @@
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+ 	void swap(const uint8_t *rec);
+ 	void present(const uint8_t *rec);
++	static void presentLoop(void *arg, wait_result_t wr);
+ };
+ 
+ OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
+@@ -300,6 +303,18 @@
+ 	if (fPresentLock == NULL) {
+ 		return false;
+ 	}
++	/* fLock exists already; a failure leaves the synchronous present */
++	uint32_t async = 0;
++	if (PE_parse_boot_argn("sweetfb_async", &async, sizeof(async)) && async != 0) {
++		thread_t th = THREAD_NULL;
++		fAsync = true;
++		if (kernel_thread_start(&AppleCLCD::presentLoop, this, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		} else {
++			fAsync = false;
++		}
++		IOLog("SWEET FB: asynchronous present %s\n", fAsync ? "on" : "failed to start");
++	}
+ 	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 
+ #if defined(DREAMLTE)
+@@ -351,6 +366,14 @@
+ 		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+ 		return;
+ 	}
++	if (fb->fAsync) {
++		if (fb->fDirty) {               /* e.g. display just turned on */
++			IOLockWakeup(fb->fLock, &fb->fDirty, false);
++		}
++		IOLockUnlock(fb->fLock);
++		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		return;
++	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+@@ -1804,6 +1827,26 @@
+ AppleCLCD::swap(const uint8_t *rec)
+ {
+ 	IOLockLock(fLock);
++	if (fAsync) {
++		/* One frame in flight: wait for the previous one to be on the
++		 * panel, so CoreAnimation never renders into a surface that is
++		 * still being read (it cycles through three). 100 ms bound. */
++		AbsoluteTime deadline;
++		clock_interval_to_deadline(100, kMillisecondScale, (uint64_t *)&deadline);
++		while (!fPowerOff && (fDirty || fPresenting)) {
++			if (IOLockSleepDeadline(fLock, &fPresenting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
++				break;
++			}
++		}
++		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++		fDirty = true;
++		IOLockWakeup(fLock, &fDirty, false);
++		IOLockUnlock(fLock);
++#if defined(DREAMLTE)
++		__atomic_add_fetch(&sweet_fb_stat_swaps, 1, __ATOMIC_RELAXED);
++#endif
++		return;
++	}
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
+ 	fDirty = true;
+ 	uint64_t now = mach_absolute_time();
+@@ -1824,6 +1867,34 @@
+ 	}
+ }
+ 
++/*
++ * Boot-arg sweetfb_async=1: the wait for the panel (about 10 ms) and the
++ * GPU copy (5.5 ms) ran inside backboardd's swap call, 16 ms of every frame
++ * in which CoreAnimation could not prepare the next one. Do them here.
++ */
++void
++AppleCLCD::presentLoop(void *arg, wait_result_t wr)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	static uint8_t rec[SWEET_FB_SWAP_REC_SIZE];     /* one display, one thread */
++	(void)wr;
++
++	IOLockLock(fb->fLock);
++	for (;;) {
++		while (!fb->fDirty || fb->fPowerOff) {
++			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
++		}
++		memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
++		fb->fDirty = false;
++		fb->fPresenting = true;
++		IOLockUnlock(fb->fLock);
++		fb->present(rec);
++		IOLockLock(fb->fLock);
++		fb->fPresenting = false;
++		IOLockWakeup(fb->fLock, &fb->fPresenting, false);
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {

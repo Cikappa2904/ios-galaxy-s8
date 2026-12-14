@@ -30,6 +30,10 @@ struct s8_perf {
 	/* while encoding: buffer copies for draws, with the bytes the old 64 KiB
 	 * rule would have copied, and the time spent in s8d_draw */
 	uint64_t enc_bytes, enc_full_bytes, draw_ns;
+	/* command buffer created -> committed, and end of one's execution ->
+	 * creation of the next (gaps under 100 ms only: animation) */
+	uint64_t open_ns, gap_ns;
+	unsigned gaps;
 	unsigned cbs, passes, full, preload, maps, flushes, late, blits, enc, draws;
 };
 extern struct s8_perf s8_perf;

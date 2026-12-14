@@ -72,6 +72,8 @@ void s8_perf_tick(void)
 	s8_log("MTL perf %s encode %u draws %llu ms, %u copies %llu KiB (was %llu)", getprogname(), p.draws,
 	    (unsigned long long)(p.draw_ns / 1000000), p.enc, (unsigned long long)(p.enc_bytes >> 10),
 	    (unsigned long long)(p.enc_full_bytes >> 10));
+	s8_log("MTL perf %s open %llu ms, gaps %u %llu ms", getprogname(), (unsigned long long)(p.open_ns / 1000000),
+	    p.gaps, (unsigned long long)(p.gap_ns / 1000000));
 	since = now;
 }
 
