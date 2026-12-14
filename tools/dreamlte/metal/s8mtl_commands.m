@@ -385,6 +385,7 @@ static void s8_shot(S8Texture *t)
 }
 
 void s8_shadow_refresh(void);
+void s8_xr_convert(S8Texture *t, BOOL to10);
 
 - (void)s8_execute
 {
@@ -421,6 +422,9 @@ void s8_shadow_refresh(void);
 		app_next = s8_now_ns() + 10000000000ULL;
 		s8_log("MTL app frame %u: %u passes, A/B mode %d", app, _npasses, s8d_cmdbuf_mode(_draw));
 	}
+	for (unsigned i = 0; i < _npasses; i++)
+		if (_passes[i].kind == 1)
+			s8_xr_convert(_passes[i].target, NO);
 	for (unsigned i = 0; i < _npasses; i++) {
 		struct s8_pass *p = &_passes[i];
 		if (p->kind == 1) {
@@ -477,6 +481,9 @@ void s8_shadow_refresh(void);
 			blits++;
 		}
 	}
+	for (unsigned i = 0; i < _npasses; i++)
+		if (_passes[i].kind == 1)
+			s8_xr_convert(_passes[i].target, YES);
 	s8_draws_total += draws;
 	if (app)
 		for (unsigned i = 0; i < _npasses; i++) {

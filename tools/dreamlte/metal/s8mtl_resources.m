@@ -457,12 +457,89 @@ void s8_surface_sync(S8Texture *t)
 	ioctl(s8_fd(), S8MALI_MAP_SURFACE, &m);
 }
 
+/*
+ * 'w30r' surfaces (10 bits a channel, extended range: launch snapshots and
+ * screenshots) are drawn as BGRA8 like every 554 target, but their reader is
+ * the CPU: Settings opened purple from such a snapshot (boot mem60; the
+ * misread grey f2f2f7 is exactly ff00bb). Convert them once the command
+ * buffer is done, and back if the GPU is to use one again. XR10: 384 + 510 c.
+ */
+#define S8_XR_SURFACES 16
+static uint32_t s8_xr_id[S8_XR_SURFACES];       /* now in the 10-bit layout */
+/* as in s8mtl_core.m: no pthread.h here */
+struct s8_mutex { long sig; char opaque[56]; };
+int pthread_mutex_lock(struct s8_mutex *);
+int pthread_mutex_unlock(struct s8_mutex *);
+static struct s8_mutex s8_xr_lock = { 0x32AAABA7, { 0 } };
+uint32_t IOSurfaceGetPixelFormat(void *surface);
+
+static BOOL s8_xr_surface(S8Texture *t)
+{
+	return t != nil && t->_iosurface != NULL && t->_cpu != NULL && t->_plane == 0 && t->_format == 554 &&
+	    t->_rowBytes >= t->_width * 4 && IOSurfaceGetPixelFormat(t->_iosurface) == 0x77333072;
+}
+
+static void s8_xr_rewrite(S8Texture *t, BOOL to10)
+{
+	s8_surface_sync(t);
+	for (NSUInteger y = 0; y < t->_height; y++) {
+		uint32_t *p = (uint32_t *)(void *)(t->_cpu + y * t->_rowBytes);
+		if (to10) {
+			for (NSUInteger x = 0; x < t->_width; x++) {
+				uint32_t v = p[x], r = (v >> 16) & 0xff, g = (v >> 8) & 0xff, b = v & 0xff;
+				p[x] = (384 + 2 * r) << 20 | (384 + 2 * g) << 10 | (384 + 2 * b);
+			}
+		} else {
+			for (NSUInteger x = 0; x < t->_width; x++) {
+				uint32_t v = p[x], r = (v >> 20) & 0x3ff, g = (v >> 10) & 0x3ff, b = v & 0x3ff;
+				r = r < 384 ? 0 : r > 894 ? 255 : (r - 384) / 2;
+				g = g < 384 ? 0 : g > 894 ? 255 : (g - 384) / 2;
+				b = b < 384 ? 0 : b > 894 ? 255 : (b - 384) / 2;
+				p[x] = 0xff000000u | r << 16 | g << 8 | b;
+			}
+		}
+	}
+	s8_surface_sync(t);
+}
+
+/* TO10: T was drawn and its command buffer is done. Else: T is about to be
+ * used by the GPU. */
+void s8_xr_convert(S8Texture *t, BOOL to10)
+{
+	static unsigned logged;
+	if (!s8_xr_surface(t))
+		return;
+	uint32_t id = IOSurfaceGetID(t->_iosurface);
+	pthread_mutex_lock(&s8_xr_lock);
+	unsigned at = S8_XR_SURFACES, slot = S8_XR_SURFACES;
+	for (unsigned i = 0; i < S8_XR_SURFACES; i++) {
+		if (s8_xr_id[i] == id)
+			at = i;
+		else if (s8_xr_id[i] == 0)
+			slot = i;
+	}
+	if (to10 == (at == S8_XR_SURFACES)) {
+		static unsigned next;
+		uint64_t t0 = s8_now_ns();
+		s8_xr_rewrite(t, to10);
+		if (!to10)
+			s8_xr_id[at] = 0;
+		else    /* full: forget the oldest, long released snapshots */
+			s8_xr_id[slot < S8_XR_SURFACES ? slot : next++ % S8_XR_SURFACES] = id;
+		if (logged++ < 40)
+			s8_log("MTL surface %u %lux%lu to %s: %llu us", id, (unsigned long)t->_width, (unsigned long)t->_height,
+			    to10 ? "10 bits (CPU reader)" : "BGRA8 (GPU again)", (unsigned long long)((s8_now_ns() - t0) / 1000));
+	}
+	pthread_mutex_unlock(&s8_xr_lock);
+}
+
 int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 {
 	static unsigned logged;
 	int ioctl(int, unsigned long, ...);
 	if (t == nil)
 		return -1;
+	s8_xr_convert(t, NO);
 	out->width = (uint32_t)t->_width;
 	out->height = (uint32_t)t->_height;
 	out->format = (uint32_t)t->_format;
