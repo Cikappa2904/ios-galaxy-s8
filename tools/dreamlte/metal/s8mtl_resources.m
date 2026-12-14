@@ -479,27 +479,47 @@ static BOOL s8_xr_surface(S8Texture *t)
 	    t->_rowBytes >= t->_width * 4 && IOSurfaceGetPixelFormat(t->_iosurface) == 0x77333072;
 }
 
-static void s8_xr_rewrite(S8Texture *t, BOOL to10)
+/* One band of rows; plain locals, so that the loops become NEON. */
+#define S8_XR_BANDS 8
+struct s8_xr_job { uint8_t *base; size_t row, w, h; BOOL to10; };
+
+static void s8_xr_band(void *ctx, size_t band)
 {
-	s8_surface_sync(t);
-	for (NSUInteger y = 0; y < t->_height; y++) {
-		uint32_t *p = (uint32_t *)(void *)(t->_cpu + y * t->_rowBytes);
-		if (to10) {
-			for (NSUInteger x = 0; x < t->_width; x++) {
-				uint32_t v = p[x], r = (v >> 16) & 0xff, g = (v >> 8) & 0xff, b = v & 0xff;
-				p[x] = (384 + 2 * r) << 20 | (384 + 2 * g) << 10 | (384 + 2 * b);
+	const struct s8_xr_job *j = ctx;
+	const size_t w = j->w, y1 = j->h * (band + 1) / S8_XR_BANDS;
+	for (size_t y = j->h * band / S8_XR_BANDS; y < y1; y++) {
+		uint32_t *restrict p = (uint32_t *)(void *)(j->base + y * j->row);
+		if (j->to10) {
+			/* 384 + 2 c in each field; no carries: 384 + 510 < 1024 */
+			for (size_t x = 0; x < w; x++) {
+				uint32_t v = p[x];
+				p[x] = 0x18060180u + ((v & 0xff0000) << 5 | (v & 0xff00) << 3 | (v & 0xff) << 1);
 			}
 		} else {
-			for (NSUInteger x = 0; x < t->_width; x++) {
-				uint32_t v = p[x], r = (v >> 20) & 0x3ff, g = (v >> 10) & 0x3ff, b = v & 0x3ff;
-				r = r < 384 ? 0 : r > 894 ? 255 : (r - 384) / 2;
-				g = g < 384 ? 0 : g > 894 ? 255 : (g - 384) / 2;
-				b = b < 384 ? 0 : b > 894 ? 255 : (b - 384) / 2;
-				p[x] = 0xff000000u | r << 16 | g << 8 | b;
+			for (size_t x = 0; x < w; x++) {
+				int32_t v = (int32_t)p[x];
+				int32_t r = ((v >> 20) & 0x3ff) - 384, g = ((v >> 10) & 0x3ff) - 384, b = (v & 0x3ff) - 384;
+				r = r < 0 ? 0 : r > 510 ? 510 : r;
+				g = g < 0 ? 0 : g > 510 ? 510 : g;
+				b = b < 0 ? 0 : b > 510 ? 510 : b;
+				p[x] = 0xff000000u | (uint32_t)(r >> 1) << 16 | (uint32_t)(g >> 1) << 8 | (uint32_t)(b >> 1);
 			}
 		}
 	}
+}
+
+void *dispatch_get_global_queue(long identifier, unsigned long flags);
+void dispatch_apply_f(size_t iterations, void *queue, void *context, void (*work)(void *, size_t));
+
+/* Boot async: 45 to 95 ms for a screen on one CPU, a visible stop at every
+ * app switch. Now on several, and no cache flush for a CPU reader. */
+static void s8_xr_rewrite(S8Texture *t, BOOL to10)
+{
+	struct s8_xr_job j = { t->_cpu, t->_rowBytes, t->_width, t->_height, to10 };
 	s8_surface_sync(t);
+	dispatch_apply_f(S8_XR_BANDS, dispatch_get_global_queue(0x21, 0), &j, s8_xr_band);    /* user interactive */
+	if (!to10)
+		s8_surface_sync(t);
 }
 
 /* TO10: T was drawn and its command buffer is done. Else: T is about to be
