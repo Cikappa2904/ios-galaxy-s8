@@ -1,0 +1,26 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -512,7 +512,6 @@
+  * output CRC; the old way stays unless the CRC follows the base address.
+  * 2 = flip whatever the test says.
+  */
+-extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ #define SWEET_FB_BUF2_PA        0xcd100000UL
+ #define SWEET_FB_IDMA0_PA       0x128b1000UL
+ #define SWEET_FB_REQ_ALL        ((1u << 31) | 0x3fu)
+@@ -584,7 +583,14 @@
+ 	}
+ 	sweet_fb_wait_frame_done();             /* maps the DECON */
+ 	sweet_fb_idma = ml_io_map(SWEET_FB_IDMA0_PA, 0x1000);
+-	sweet_fb_buf2 = (uintptr_t)ml_io_map_wcomb(SWEET_FB_BUF2_PA, (bpr * h + 4095) & ~4095u);
++	/* Mapped as the panel itself is (SweetSurface): boot flip panicked in
++	 * ml_io_map_wcomb, whose kmem_alloc of 16 MiB of kernel addresses
++	 * failed (KERN_NO_SPACE) and does not return failures. */
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SWEET_FB_BUF2_PA,
++	    (bpr * h + 4095) & ~4095u, kIODirectionInOut);
++	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
++	sweet_fb_buf2 = map != NULL ? (uintptr_t)map->getVirtualAddress() : 0;  /* kept for good */
++	OSSafeReleaseNULL(md);
+ 	if (sweet_fb_decon == 0 || sweet_fb_idma == 0 || sweet_fb_buf2 == 0 ||
+ 	    *(volatile uint32_t *)(sweet_fb_idma + 0x40) != sweet_fb_buf_pa[0]) {
+ 		IOLog("SWEET FB: flip: cannot map, or IDMA_G0 does not read the panel buffer\n");
