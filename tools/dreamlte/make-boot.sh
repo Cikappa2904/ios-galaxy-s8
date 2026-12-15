@@ -15,6 +15,10 @@ mkdir -p "$work"
 # The ADT canvas must match the size the kernel presents (SweetFramebuffer).
 canvas=1125x2436
 [[ " $args " == *" sweetfb_native=1 "* ]] && canvas=1440x2960
+# sweetfb_canvas=W: a W-wide canvas with the 1440x2960 panel's shape (kernel 0146)
+if [[ " $args " =~ \ sweetfb_canvas=([0-9]+)\  ]]; then
+	cw=${BASH_REMATCH[1]}; canvas=${cw}x$(( cw * 2960 / 1440 & ~1 ))
+fi
 python3 "$repo/tools/mkadt_dreamlte.py" "$work/dreamlte.adt" --canvas "$canvas"
 # S8_OVERLAY=FILE: an S8OVL1 archive (mkoverlay.py) for the kernel to install.
 python3 "$repo/tools/mkpayload.py" "$kernel" "$work/dreamlte.adt" "$work/payload.bin" --cmdline "$args" \

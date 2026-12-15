@@ -1,0 +1,53 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -227,6 +227,7 @@
+ #if defined(DREAMLTE)
+ /* two panel buffers, see sweet_fb_flip_test */
+ static uintptr_t sweet_fb_buf2;                 /* kernel mapping of the second buffer */
++static bool sweet_fb_linear;                    /* sweetfb_canvas: linear magnification */
+ static int sweet_fb_flip = -1;                  /* -1 not tested yet, 0 off, 1 on */
+ static unsigned sweet_fb_front;                 /* buffer on the panel: 0 or 1 */
+ #endif
+@@ -282,6 +283,23 @@
+ 	int scale = 0;
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
+ 	fScale = scale != 0 && !native && fWidth <= SWEET_FB_ROW_MAX;
++	/*
++	 * Boot-arg sweetfb_canvas=W (a multiple of 16, below the panel width):
++	 * iOS draws a W-wide canvas with the panel's shape (1080: 1080x2220,
++	 * 56 % of the pixels) and the GPU stretches it over the panel with
++	 * linear filtering. Boot turbo: 14 of the 25 ms of GPU time per frame
++	 * are pixel work at 1440x2960. 1125x2436 (the iPhone X) made SpringBoard
++	 * abort on a missing BoundingPathBitmap asset (boot 39); the panel's own
++	 * shape, like the native 1440x2960, is no iPhone size.
++	 */
++	uint32_t canvas = 0;
++	if (PE_parse_boot_argn("sweetfb_canvas", &canvas, sizeof(canvas)) && canvas >= 720 &&
++	    canvas < fWidth && (canvas & 15) == 0 && fWidth <= SWEET_FB_ROW_MAX) {
++		fLogicalW = canvas;
++		fLogicalH = (uint32_t)((uint64_t)canvas * fHeight / fWidth) & ~1u;
++		fScale = true;
++		sweet_fb_linear = true;
++	}
+ 	if (fScale) {
+ 		fOffX = fOffY = 0;
+ 	}
+@@ -1321,6 +1339,8 @@
+ #define S8GPU_SLOTS             40      /* 16 tables each at most, of the 1024 in the pool */
+ #define S8GPU_SLOT_VA           0x100000000ULL
+ #define S8_BLIT_TARGET          0x1a0   /* u64 in the blob: RGB render target base */
++#define S8_BLIT_SAMPLER         0x480   /* sampler descriptor, first word */
++#define S8_BLIT_MAG_NEAREST     (1u << 28)      /* magnify_nearest (mali-blit-gen: byte 0x483 bit 4) */
+ #define S8GPU_SLOT_SIZE         0x2000000ULL                    /* 32 MiB */
+ #define S8GPU_PANEL_PA          0xcc000000ULL
+ #define S8GPU_PANEL_SIZE        (5760ULL * 2960)
+@@ -1655,6 +1675,9 @@
+ 	}
+ 	/* render target address: the buffer that is not on the panel */
+ 	s8gpu_blob[S8_BLIT_TARGET / 4] = sweet_fb_buf_pa[sweet_fb_flip > 0 ? sweet_fb_front ^ 1 : 0];
++	if (sweet_fb_linear) {
++		s8gpu_blob[S8_BLIT_SAMPLER / 4] &= ~S8_BLIT_MAG_NEAREST;
++	}
+ 	s8gpu_blob[S8_BLIT_TEX_SIZE / 4] = (w - 1) | ((h - 1) << 16);
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4] = (uint32_t)pa;
+ 	s8gpu_blob[S8_BLIT_SURF_PTR / 4 + 1] = (uint32_t)(pa >> 32);
