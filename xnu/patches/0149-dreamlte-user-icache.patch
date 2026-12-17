@@ -1,0 +1,136 @@
+Galaxy S8: clean the data cache when iOS programs sync fresh code (JIT).
+
+diff --git a/osfmk/arm64/machine_routines_asm.s b/osfmk/arm64/machine_routines_asm.s
+index 2449334..d0544ea 100644
+--- a/osfmk/arm64/machine_routines_asm.s
++++ b/osfmk/arm64/machine_routines_asm.s
+@@ -444,6 +444,34 @@ copyio_error:
+ 	POP_FRAME
+ 	ARM64_STACK_EPILOG
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++/*
++ * int s8_user_cache_line(uint64_t va, int invalidate_data)
++ *	Cache maintenance of one line of the current task, for handle_msr_trap.
++ *	EFAULT when the address is not mapped.
++ */
++	.text
++	.align 2
++	.globl EXT(s8_user_cache_line)
++LEXT(s8_user_cache_line)
++	ARM64_STACK_PROLOG
++	PUSH_FRAME
++	COPYIO_RECOVER_RANGE 2f
++	cbnz	w1, 1f
++	dc		cvau, x0							// new instructions to the PoU
++	dsb		ish
++	ic		ivau, x0
++	b		2f
++1:
++	dc		civac, x0
++2:
++	dsb		ish
++	isb		sy
++	mov		x0, #0
++	POP_FRAME
++	ARM64_STACK_EPILOG
++#endif
++
+ /*
+  * int _bcopyin(const char *src, char *dst, vm_size_t len)
+  */
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index e01c124..9a93da7 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -651,8 +651,20 @@
+ #define SCTLR_JOP_KEYS_DEFAULT  0
+ #endif
+ 
++/*
++ * Galaxy S8: user cache maintenance traps to handle_msr_trap. iOS's
++ * sys_icache_invalidate only does "ic ivau", enough on Apple's CPUs, whose
++ * instruction fetch sees the data cache. Exynos 8895 also needs the line
++ * cleaned ("dc cvau") first, or fresh JIT code is fetched stale.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++#define SCTLR_UCI_DEFAULT       0
++#else
++#define SCTLR_UCI_DEFAULT       SCTLR_UCI_ENABLED
++#endif
++
+ #define SCTLR_EL1_DEFAULT \
+-	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
++	(SCTLR_RESERVED | SCTLR_UCI_DEFAULT | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
+ 	 SCTLR_I_ENABLED | SCTLR_SED_DISABLED | SCTLR_CP15BEN_ENABLED |                    \
+ 	 SCTLR_SA0_ENABLED | SCTLR_SA_ENABLED | SCTLR_C_ENABLED | SCTLR_M_ENABLED |        \
+ 	 SCTLR_CSEH_DEFAULT | SCTLR_DSSBS_DEFAULT |                                        \
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 87fb8a8..b45a19a 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -143,6 +143,9 @@ static void handle_mach_absolute_time_trap(arm_saved_state_t *);
+ static void handle_mach_continuous_time_trap(arm_saved_state_t *);
+ 
+ static void handle_msr_trap(arm_saved_state_t *state, uint32_t esr);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++static bool s8_user_cache_op(arm_saved_state_t *state, uint32_t esr);
++#endif
+ #if __has_feature(ptrauth_calls)
+ static void handle_pac_fail(arm_saved_state_t *state, uint32_t esr) __dead2;
+ #endif
+@@ -707,6 +710,11 @@ sleh_synchronous(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ 		break;
+ 
+ 	case ESR_EC_MSR_TRAP:
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++		if (is_user && s8_user_cache_op(state, esr)) {
++			break;
++		}
++#endif
+ 		handle_msr_trap(state, esr);
+ 		break;
+ /**
+@@ -1699,6 +1707,42 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE) && defined(DREAMLTE)
++/*
++ * EL0 "ic ivau", "dc cvau/cvac/civac" (SCTLR_EL1.UCI is 0, see
++ * SCTLR_UCI_DEFAULT). ISS of a trapped system instruction: Op0 [21:20],
++ * Op2 [19:17], Op1 [16:14], CRn [13:10], Rt [9:5], CRm [4:1], read [0].
++ */
++extern int s8_user_cache_line(uint64_t va, int invalidate_data);
++
++static bool
++s8_user_cache_op(arm_saved_state_t *state, uint32_t esr)
++{
++	static _Atomic uint32_t lines;
++	uint32_t iss = esr & 0x1ffffff;
++	uint32_t crm = (iss >> 1) & 15, rt = (iss >> 5) & 31;
++
++	if (!is_saved_state64(state) ||
++	    (iss & ~((15u << 1) | (31u << 5))) != ((1u << 20) | (1u << 17) | (3u << 14) | (7u << 10)) ||
++	    (crm != 5 && crm != 10 && crm != 11 && crm != 14)) {
++		return false;
++	}
++	uint64_t va = rt == 31 ? 0 : get_saved_state_reg(state, rt);
++	va &= ~63ULL;
++	/* Never a kernel address: EL1 could reach it. */
++	if (va < MACH_VM_MAX_ADDRESS) {
++		(void)s8_user_cache_line(va, crm == 10 || crm == 14);
++	}
++	add_saved_state_pc(state, 4);
++
++	uint32_t n = os_atomic_inc(&lines, relaxed);
++	if ((n & (n - 1)) == 0) {
++		printf("S8 ICACHE: %u user cache lines synced (crm %u)\n", n, crm);
++	}
++	return true;
++}
++#endif
++
+ __attribute__((noreturn))
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint32_t esr)
