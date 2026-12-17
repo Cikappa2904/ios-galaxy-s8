@@ -15,6 +15,9 @@
 #import "s8mtl.h"
 
 void *memcpy(void *, const void *, size_t);
+int snprintf(char *, size_t, const char *, ...);
+int strncmp(const char *, const char *, size_t);
+size_t strlen(const char *);
 void *memset(void *, int, size_t);
 void *realloc(void *, size_t);
 void *malloc(size_t);
@@ -942,23 +945,104 @@ const char *getprogname(void);
 
 /* Which kernels would run and on what (the skipped work is what stays
  * black or stale on screen): the first 40 dispatches, with the textures
- * bound since the last one. */
-static unsigned s8_dispatches;
+ * bound since the last one. VideoToolbox's kernels (the wallpaper is made
+ * by VTMTSComputeFunction) get 16 more, with their function constants and
+ * every binding. */
+static unsigned s8_dispatches, s8_vt_dispatches;
+uint32_t IOSurfaceGetPixelFormat(void *surface);
 
-static void s8_log_dispatch(id pipeline, const char *how, MTLSize g, MTLSize t)
+static void s8_log_hex(const char *what, NSUInteger i, const uint8_t *p, NSUInteger n)
 {
-	if (s8_dispatches++ >= 40)
+	char hex[100];
+	NSUInteger k = 0;
+	for (; k < n && k < 48; k++)
+		snprintf(hex + 2 * k, 3, "%02x", p[k]);
+	hex[2 * k] = 0;
+	s8_log("MTL vt %s %lu: %s", what, (unsigned long)i, hex);
+}
+
+static void s8_log_texture(const char *what, NSUInteger i, id t)
+{
+	if (t == nil || ![t isKindOfClass:[S8Texture class]]) {
+		if (t != nil)
+			s8_log("MTL %s %lu: %s", what, (unsigned long)i, class_getName(object_getClass(t)));
 		return;
-	S8ComputePipelineState *p = pipeline;
-	s8_log("MTL dispatch %.40s %s %lux%lux%lu x %lux%lux%lu [%s]", p ? p->_name : "-", how,
-	    (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth, (unsigned long)t.width,
-	    (unsigned long)t.height, (unsigned long)t.depth, getprogname());
+	}
+	S8Texture *x = t;
+	uint32_t fcc = x->_iosurface ? IOSurfaceGetPixelFormat(x->_iosurface) : 0;
+	s8_log("MTL %s %lu: %lux%lu fmt %lu surf %u '%c%c%c%c' plane %lu bpr %lu usage 0x%lx cpu %d", what,
+	    (unsigned long)i, (unsigned long)x->_width, (unsigned long)x->_height, (unsigned long)x->_format,
+	    x->_iosurface ? IOSurfaceGetID(x->_iosurface) : 0, fcc ? (char)(fcc >> 24) : '-',
+	    fcc ? (char)(fcc >> 16) : '-', fcc ? (char)(fcc >> 8) : '-', fcc ? (char)fcc : '-',
+	    (unsigned long)x->_plane, (unsigned long)x->_rowBytes, (unsigned long)x->_usage, x->_cpu != NULL);
 }
 
 @implementation S8ComputeEncoder
 S8_FORWARDING
+
+- (void)dealloc
+{
+	for (unsigned i = 0; i < S8_CS_SLOTS; i++) {
+		[_tex[i] release];
+		[_buf[i] release];
+	}
+	[super dealloc];
+}
+
+- (void)s8_dispatch:(const char *)how groups:(MTLSize)g threads:(MTLSize)t
+{
+	S8ComputePipelineState *p = _pipeline;
+	BOOL vt = p != nil && strncmp(p->_name, "VTMTS", 5) == 0;
+	if (vt ? s8_vt_dispatches++ < 16 : s8_dispatches++ < 40) {
+		s8_log("MTL dispatch %.40s %s %lux%lux%lu x %lux%lux%lu [%s]", p ? p->_name : "-", how,
+		    (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth, (unsigned long)t.width,
+		    (unsigned long)t.height, (unsigned long)t.depth, getprogname());
+		if (vt) {
+			size_t n = strlen(p->_constants);
+			for (size_t o = 0; o < n && o < 400; o += 100)
+				s8_log("MTL vt constants %.100s", p->_constants + o);
+			for (unsigned i = 0; i < S8_CS_SLOTS; i++) {
+				s8_log_texture("vt texture", i, _tex[i]);
+				if (_buf[i] != nil && [_buf[i] isKindOfClass:[S8Buffer class]]) {
+					S8Buffer *b = _buf[i];
+					const uint8_t *c = b->_mem.cpu != NULL ? b->_mem.cpu : b->_nocopy;
+					s8_log("MTL vt buffer %u: length %lu offset %lu", i, (unsigned long)b->_length,
+					    (unsigned long)_bufOff[i]);
+					if (c != NULL && _bufOff[i] < b->_length)
+						s8_log_hex("buffer", i, c + _bufOff[i], b->_length - _bufOff[i]);
+				}
+				if (_bytesLen[i] != 0)
+					s8_log_hex("bytes", i, _bytes[i], _bytesLen[i]);
+			}
+		}
+	}
+}
+
 - (void)setComputePipelineState:(id)s { _pipeline = s; }
-- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i { (void)b; (void)o; (void)i; }
+- (void)setBuffer:(id)b offset:(NSUInteger)o atIndex:(NSUInteger)i
+{
+	if (i >= S8_CS_SLOTS)
+		return;
+	[b retain];
+	[_buf[i] release];
+	_buf[i] = b;
+	_bufOff[i] = o;
+	_bytesLen[i] = 0;
+}
+- (void)setBufferOffset:(NSUInteger)o atIndex:(NSUInteger)i
+{
+	if (i < S8_CS_SLOTS)
+		_bufOff[i] = o;
+}
+- (void)setBytes:(const void *)p length:(NSUInteger)n atIndex:(NSUInteger)i
+{
+	if (i >= S8_CS_SLOTS || p == NULL)
+		return;
+	[_buf[i] release];
+	_buf[i] = nil;
+	_bytesLen[i] = n < sizeof(_bytes[i]) ? n : sizeof(_bytes[i]);
+	memcpy(_bytes[i], p, _bytesLen[i]);
+}
 - (void)setTexture:(id)t atIndex:(NSUInteger)i
 {
 	if (s8_dispatches < 40 && t != nil && [t isKindOfClass:[S8Texture class]]) {
@@ -967,8 +1051,14 @@ S8_FORWARDING
 		    (unsigned long)x->_width, (unsigned long)x->_height, (unsigned long)x->_format,
 		    x->_iosurface ? IOSurfaceGetID(x->_iosurface) : 0, (unsigned long)x->_usage);
 	}
+	if (i >= S8_CS_SLOTS)
+		return;
+	[t retain];
+	[_tex[i] release];
+	_tex[i] = t;
 }
+- (void)setSamplerState:(id)s atIndex:(NSUInteger)i { (void)s; (void)i; }
 - (void)setThreadgroupMemoryLength:(NSUInteger)l atIndex:(NSUInteger)i { (void)l; (void)i; }
-- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { s8_log_dispatch(_pipeline, "groups", g, t); }
-- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { s8_log_dispatch(_pipeline, "threads", g, t); }
+- (void)dispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self s8_dispatch:"groups" groups:g threads:t]; }
+- (void)dispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self s8_dispatch:"threads" groups:g threads:t]; }
 @end

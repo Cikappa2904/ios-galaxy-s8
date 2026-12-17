@@ -27,17 +27,31 @@ char *strstr(const char *, const char *);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 const char *getprogname(void);
 
-/* 0 with boot-arg s8vtcompute=0: VideoToolbox's GPU paths are refused
- * (newComputePipelineStateWithFunction:error:, render pipelines below). */
-static int s8_vt_gpu(void)
+/* Boot-arg s8vtcompute: 0 refuses VideoToolbox's GPU paths
+ * (newComputePipelineStateWithFunction:error:, render pipelines below);
+ * 2 refuses its render pipelines as 0 does but gives its compute kernels a
+ * pipeline, so that their dispatches are logged with what they bind
+ * (wallpaper study); 1 (default) refuses nothing. */
+static int s8_vt_mode(void)
 {
-	static int on = -1;
-	if (on < 0) {
+	static int mode = -1;
+	if (mode < 0) {
 		char args[1024] = "";
 		size_t alen = sizeof(args) - 1;
-		on = !(sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0 && strstr(args, "s8vtcompute=0") != NULL);
+		mode = 1;
+		if (sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0) {
+			if (strstr(args, "s8vtcompute=0") != NULL)
+				mode = 0;
+			else if (strstr(args, "s8vtcompute=2") != NULL)
+				mode = 2;
+		}
 	}
-	return on;
+	return mode;
+}
+
+static int s8_vt_gpu(void)
+{
+	return s8_vt_mode() == 1;
 }
 
 @implementation S8MaliDevice
@@ -354,7 +368,7 @@ static id s8_error(const char *what)
 	 * (VTMTSVertexFunction/VTMTSFragmentFunction, in the shader cache) or
 	 * the CPU instead.
 	 */
-	if (!s8_vt_gpu() && strncmp(name, "VTMTSCompute", 12) == 0) {
+	if (s8_vt_mode() == 0 && strncmp(name, "VTMTSCompute", 12) == 0) {
 		s8_log("MTL compute pipeline %.40s refused (s8vtcompute=0) [%s]", name, getprogname());
 		if (error != NULL)
 			*error = [objc_getClass("NSError") errorWithDomain:[objc_getClass("NSString")
@@ -366,6 +380,8 @@ static id s8_error(const char *what)
 	S8ComputePipelineState *p = [[S8ComputePipelineState alloc] init];
 	p->_s8device = self;
 	snprintf(p->_name, sizeof(p->_name), "%s", name);
+	if (function != nil && [function isKindOfClass:[S8Function class]])
+		snprintf(p->_constants, sizeof(p->_constants), "%s", ((S8Function *)function)->_constants);
 	return p;
 }
 

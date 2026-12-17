@@ -233,8 +233,13 @@ struct s8_pass {
 - (instancetype)initWithS8CommandBuffer:(S8CommandBuffer *)cb;
 @end
 
+#define S8_CS_SLOTS 8
 @interface S8ComputeEncoder : _MTLCommandEncoder <MTLComputeCommandEncoder> {
 	id _pipeline;           /* S8ComputePipelineState, not retained (dispatch log) */
+	/* bindings since the last dispatch, for the VideoToolbox dispatch log (retained) */
+	id _tex[S8_CS_SLOTS], _buf[S8_CS_SLOTS];
+	NSUInteger _bufOff[S8_CS_SLOTS], _bytesLen[S8_CS_SLOTS];
+	uint8_t _bytes[S8_CS_SLOTS][64];
 }
 @end
 
@@ -242,6 +247,7 @@ struct s8_pass {
 @public
 	id _s8device;
 	char _name[48];         /* the kernel's function name */
+	char _constants[512];   /* its function constants (S8Function), for the log */
 }
 @end
 
