@@ -27,21 +27,21 @@ char *strstr(const char *, const char *);
 int sysctlbyname(const char *, void *, size_t *, void *, size_t);
 const char *getprogname(void);
 
-/* Boot-arg s8vtcompute: 0 refuses VideoToolbox's GPU paths
+/* Boot-arg s8vtcompute: 0 (default) refuses VideoToolbox's GPU paths
  * (newComputePipelineStateWithFunction:error:, render pipelines below);
  * 2 refuses its render pipelines as 0 does but gives its compute kernels a
  * pipeline, so that their dispatches are logged with what they bind
- * (wallpaper study); 1 (default) refuses nothing. */
+ * (wallpaper study); 1 refuses nothing. */
 static int s8_vt_mode(void)
 {
 	static int mode = -1;
 	if (mode < 0) {
 		char args[1024] = "";
 		size_t alen = sizeof(args) - 1;
-		mode = 1;
+		mode = 0;
 		if (sysctlbyname("kern.bootargs", args, &alen, NULL, 0) == 0) {
-			if (strstr(args, "s8vtcompute=0") != NULL)
-				mode = 0;
+			if (strstr(args, "s8vtcompute=1") != NULL)
+				mode = 1;
 			else if (strstr(args, "s8vtcompute=2") != NULL)
 				mode = 2;
 		}
