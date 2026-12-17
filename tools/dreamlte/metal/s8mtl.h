@@ -14,6 +14,7 @@
 #import "sdk/metal_min.h"
 #include "../s8mali_ioctl.h"
 
+#include "s8mtl_settle.h"
 #include "s8mtl_core.h"
 #include "s8mtl_draw.h"
 
@@ -123,6 +124,7 @@ id s8_forward(id self, SEL sel);
 	id _parent;             /* texture views share their parent's memory */
 	s8_mem _shadow;         /* GPU copy of texels the GPU cannot see (NoCopy buffers) */
 	NSUInteger _shadowSize;
+	struct s8_settle _settle;       /* what _shadow holds */
 	BOOL _gpuClean;         /* render target: CPU caches already cleaned over it */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc;

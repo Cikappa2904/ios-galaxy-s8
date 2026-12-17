@@ -69,6 +69,7 @@ void s8_perf_tick(void)
 	    (unsigned long long)(p.late_bytes >> 10), (unsigned long long)(p.late_ns / 1000000),
 	    (unsigned long long)(p.shadow_bytes >> 10), (unsigned long long)(p.shadow_ns / 1000000), p.blits,
 	    (unsigned long long)(p.blit_ns / 1000000));
+	s8_log("MTL perf %s shadow checks %llu KiB", getprogname(), (unsigned long long)(p.check_bytes >> 10));
 	s8_log("MTL perf %s encode %u draws %llu ms, %u copies %llu KiB (was %llu)", getprogname(), p.draws,
 	    (unsigned long long)(p.draw_ns / 1000000), p.enc, (unsigned long long)(p.enc_bytes >> 10),
 	    (unsigned long long)(p.enc_full_bytes >> 10));

@@ -254,6 +254,7 @@ static void s8_copy_rows(uint8_t *dst, NSUInteger dstPitch, const uint8_t *src, 
 	s8_copy_rows(_cpu + r.origin.y * _rowBytes + r.origin.x * bpp, _rowBytes, bytes, bpr,
 	    r.size.width * bpp, r.size.height);
 	s8_surface_sync(self);
+	memset(&_settle, 0, sizeof(_settle));   /* copy it again */
 }
 
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes
@@ -405,33 +406,53 @@ static struct { S8Texture *t; NSUInteger size; } s8_shadows[512];
 static unsigned s8_nshadows;
 static int s8_shadow_lock;      /* command buffers may be encoded on several threads */
 
-static void s8_shadow_note(S8Texture *t, NSUInteger size)
+/* YES: s8_shadow_refresh will fill the copy before the GPU runs. */
+static BOOL s8_shadow_note(S8Texture *t, NSUInteger size)
 {
 	while (__atomic_exchange_n(&s8_shadow_lock, 1, __ATOMIC_ACQUIRE))
 		;
 	for (unsigned i = 0; i < s8_nshadows; i++)
 		if (s8_shadows[i].t == t) {
+			s8_shadows[i].size = size;
 			__atomic_store_n(&s8_shadow_lock, 0, __ATOMIC_RELEASE);
-			return;
+			return YES;
 		}
-	if (s8_nshadows < 512) {
+	BOOL room = s8_nshadows < 512;
+	if (room) {
 		s8_shadows[s8_nshadows].t = [t retain];
 		s8_shadows[s8_nshadows].size = size;
 		s8_nshadows++;
 	}
 	__atomic_store_n(&s8_shadow_lock, 0, __ATOMIC_RELEASE);
+	return room;
 }
 
 void s8_shadow_refresh(void)
 {
 	while (__atomic_exchange_n(&s8_shadow_lock, 1, __ATOMIC_ACQUIRE))
 		;
+	/* first commit after a pause: check the images whole, no later commit
+	 * may come to notice what changed meanwhile */
+	static uint64_t last;
+	uint64_t now = s8_now_ns();
+	int paused = now - last > 100000000ull;
+	last = now;
 	for (unsigned i = 0; i < s8_nshadows; i++) {
 		S8Texture *t = s8_shadows[i].t;
 		if (t->_shadow.cpu != NULL && t->_cpu != NULL && s8_shadows[i].size <= t->_shadowSize)
 		{
-			memcpy(t->_shadow.cpu, t->_cpu, s8_shadows[i].size);
-			s8_perf.shadow_bytes += s8_shadows[i].size;
+			/* A8: the glyph atlas, written in place; targets: GPU-written */
+			size_t read, size = s8_shadows[i].size;
+			int changed = (t->_usage & 4) != 0;
+			if (!changed) {
+				changed = s8_settle_changed(&t->_settle, t->_cpu, size,
+				    paused || t->_format == MTLPixelFormatA8Unorm, &read);
+				s8_perf.check_bytes += read;
+			}
+			if (changed) {
+				memcpy(t->_shadow.cpu, t->_cpu, size);
+				s8_perf.shadow_bytes += size;
+			}
 		}
 		[t release];
 	}
@@ -640,13 +661,17 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 			s8_mem_free(&t->_shadow);
 			t->_shadowSize = 0;
 		}
-		if (t->_shadow.gpu == 0 && s8_mem_alloc(&t->_shadow, size, 256) == 0)
+		if (t->_shadow.gpu == 0 && s8_mem_alloc(&t->_shadow, size, 256) == 0) {
 			t->_shadowSize = size;
+			memset(&t->_settle, 0, sizeof(t->_settle));     /* empty: copy */
+		}
 		if (t->_shadow.gpu != 0) {
-			memcpy(t->_shadow.cpu, t->_cpu, size);
-			s8_perf.copy_bytes += size;
 			out->gpu = t->_shadow.gpu;
-			s8_shadow_note(t, size);
+			/* copied at the commit, if it changed; here only if the list is full */
+			if (!s8_shadow_note(t, size)) {
+				memcpy(t->_shadow.cpu, t->_cpu, size);
+				s8_perf.copy_bytes += size;
+			}
 		} else if (logged++ < 10) {
 			s8_log("MTL texture %lux%lu fmt %lu: no GPU memory for its copy", (unsigned long)t->_width,
 			    (unsigned long)t->_height, (unsigned long)t->_format);

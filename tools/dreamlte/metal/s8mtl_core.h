@@ -34,6 +34,7 @@ struct s8_perf {
 	 * creation of the next (gaps under 100 ms only: animation) */
 	uint64_t open_ns, gap_ns, slot_ns;      /* slot: commits waiting for the GPU queue */
 	unsigned gaps;
+	uint64_t check_bytes;   /* CPU images hashed instead of copied */
 	unsigned cbs, passes, full, preload, maps, flushes, late, blits, enc, draws;
 };
 extern struct s8_perf s8_perf;
