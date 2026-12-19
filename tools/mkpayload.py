@@ -39,6 +39,11 @@ LC_SEGMENT_64, LC_UNIXTHREAD, LC_DYLD_CHAINED_FIXUPS = 0x19, 0x5, 0x80000034
 PAGE = 0x4000
 BOOT_LINE_LENGTH = 608
 CMDLINE = 0x48
+# Galaxy S8: S-Boot copies the payload (the initrd) to 0x89000000 and then its
+# device tree to 0x8a000000 (235520 bytes, /proc/last_kmsg): those bytes of the
+# payload are lost. Until fluid2 they were 230 KB of the Metal driver, by luck
+# functions nobody calls. Nothing may lie there.
+FDT_HOLE = (0x1000000, 0x1080000)
 SEG_TABLE = CMDLINE + BOOT_LINE_LENGTH	# 0x2a8
 
 
@@ -185,14 +190,22 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, overlay_path=None):
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
     seg_table = []
-    for vmaddr, vmsize, data in pieces:
+
+    def place(data):
+        if len(out) < FDT_HOLE[1] and len(out) + len(data) > FDT_HOLE[0]:
+            out.extend(bytes(FDT_HOLE[1] - len(out)))
         off = len(out)
-        out += data
-        out += b'\0' * (-len(out) & 0xf)
-        seg_table.append((vmaddr, vmsize, off, len(data)))
-    adt_off = len(out)
-    out += adt_blob
-    out += b'\0' * (-len(out) & 0xf)
+        out.extend(data)
+        out.extend(bytes(-len(out) & 0xf))
+        return off
+
+    # the device tree before the overlay, the last and least vital piece
+    npre = len(pieces) - (overlay is not None)
+    for vmaddr, vmsize, data in pieces[:npre]:
+        seg_table.append((vmaddr, vmsize, place(data), len(data)))
+    adt_off = place(adt_blob)
+    for vmaddr, vmsize, data in pieces[npre:]:
+        seg_table.append((vmaddr, vmsize, place(data), len(data)))
 
     struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(pieces))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
