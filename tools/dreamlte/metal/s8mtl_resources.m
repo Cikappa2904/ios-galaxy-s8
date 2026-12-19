@@ -505,6 +505,7 @@ void s8_surface_sync(S8Texture *t)
  */
 #define S8_XR_SURFACES 16
 static uint32_t s8_xr_id[S8_XR_SURFACES];       /* now in the 10-bit layout */
+static uint32_t s8_xr_gen[S8_XR_SURFACES], s8_xr_count;
 /* as in s8mtl_core.m: no pthread.h here */
 struct s8_mutex { long sig; char opaque[56]; };
 int pthread_mutex_lock(struct s8_mutex *);
@@ -520,19 +521,20 @@ static BOOL s8_xr_surface(S8Texture *t)
 
 /* One band of rows; plain locals, so that the loops become NEON. */
 #define S8_XR_BANDS 8
-struct s8_xr_job { uint8_t *base; size_t row, w, h; BOOL to10; };
+struct s8_xr_job { uint8_t *base; size_t row, w, h; BOOL to10; uint8_t *out; };       /* out: base, or a copy */
 
 static void s8_xr_band(void *ctx, size_t band)
 {
 	const struct s8_xr_job *j = ctx;
 	const size_t w = j->w, y1 = j->h * (band + 1) / S8_XR_BANDS;
 	for (size_t y = j->h * band / S8_XR_BANDS; y < y1; y++) {
-		uint32_t *restrict p = (uint32_t *)(void *)(j->base + y * j->row);
+		uint32_t *p = (uint32_t *)(void *)(j->base + y * j->row);
+		uint32_t *restrict o = (uint32_t *)(void *)(j->out + y * j->row);
 		if (j->to10) {
 			/* 384 + 2 c in each field; no carries: 384 + 510 < 1024 */
 			for (size_t x = 0; x < w; x++) {
 				uint32_t v = p[x];
-				p[x] = 0x18060180u + ((v & 0xff0000) << 5 | (v & 0xff00) << 3 | (v & 0xff) << 1);
+				o[x] = 0x18060180u + ((v & 0xff0000) << 5 | (v & 0xff00) << 3 | (v & 0xff) << 1);
 			}
 		} else {
 			for (size_t x = 0; x < w; x++) {
@@ -541,7 +543,7 @@ static void s8_xr_band(void *ctx, size_t band)
 				r = r < 0 ? 0 : r > 510 ? 510 : r;
 				g = g < 0 ? 0 : g > 510 ? 510 : g;
 				b = b < 0 ? 0 : b > 510 ? 510 : b;
-				p[x] = 0xff000000u | (uint32_t)(r >> 1) << 16 | (uint32_t)(g >> 1) << 8 | (uint32_t)(b >> 1);
+				o[x] = 0xff000000u | (uint32_t)(r >> 1) << 16 | (uint32_t)(g >> 1) << 8 | (uint32_t)(b >> 1);
 			}
 		}
 	}
@@ -554,7 +556,7 @@ void dispatch_apply_f(size_t iterations, void *queue, void *context, void (*work
  * app switch. Now on several, and no cache flush for a CPU reader. */
 static void s8_xr_rewrite(S8Texture *t, BOOL to10)
 {
-	struct s8_xr_job j = { t->_cpu, t->_rowBytes, t->_width, t->_height, to10 };
+	struct s8_xr_job j = { t->_cpu, t->_rowBytes, t->_width, t->_height, to10, t->_cpu };
 	s8_surface_sync(t);
 	dispatch_apply_f(S8_XR_BANDS, dispatch_get_global_queue(0x21, 0), &j, s8_xr_band);    /* user interactive */
 	if (!to10)
@@ -563,11 +565,12 @@ static void s8_xr_rewrite(S8Texture *t, BOOL to10)
 
 /* TO10: T was drawn and its command buffer is done. Else: T is about to be
  * used by the GPU. */
-void s8_xr_convert(S8Texture *t, BOOL to10)
+BOOL s8_xr_convert(S8Texture *t, BOOL to10)
 {
 	static unsigned logged;
 	if (!s8_xr_surface(t))
-		return;
+		return NO;
+	BOOL done = NO;
 	uint32_t id = IOSurfaceGetID(t->_iosurface);
 	pthread_mutex_lock(&s8_xr_lock);
 	unsigned at = S8_XR_SURFACES, slot = S8_XR_SURFACES;
@@ -581,15 +584,56 @@ void s8_xr_convert(S8Texture *t, BOOL to10)
 		static unsigned next;
 		uint64_t t0 = s8_now_ns();
 		s8_xr_rewrite(t, to10);
+		done = YES;
 		if (!to10)
 			s8_xr_id[at] = 0;
-		else    /* full: forget the oldest, long released snapshots */
-			s8_xr_id[slot < S8_XR_SURFACES ? slot : next++ % S8_XR_SURFACES] = id;
+		else {  /* full: forget the oldest, long released snapshots */
+			at = slot < S8_XR_SURFACES ? slot : next++ % S8_XR_SURFACES;
+			s8_xr_id[at] = id;
+			s8_xr_gen[at] = ++s8_xr_count;
+		}
 		if (logged++ < 40)
 			s8_log("MTL surface %u %lux%lu to %s: %llu us", id, (unsigned long)t->_width, (unsigned long)t->_height,
 			    to10 ? "10 bits (CPU reader)" : "BGRA8 (GPU again)", (unsigned long long)((s8_now_ns() - t0) / 1000));
 	}
 	pthread_mutex_unlock(&s8_xr_lock);
+	return done;
+}
+
+/*
+ * A 'w30r' surface in the 10-bit layout that the GPU only samples: a BGRA8 copy
+ * of it, and the surface stays as its CPU reader wants it. The screenshot's
+ * preview on the screen used to turn the surface back to BGRA8 just before
+ * ScreenshotServices saved it (PNGs with red blacks: boots up to demo6).
+ * 0: T has to be bound itself.
+ */
+static uint64_t s8_xr_copy(S8Texture *t)
+{
+	static unsigned logged;
+	uint64_t gpu = 0, size = (uint64_t)t->_rowBytes * t->_height;
+	if (!s8_xr_surface(t))
+		return 0;
+	uint32_t id = IOSurfaceGetID(t->_iosurface);
+	pthread_mutex_lock(&s8_xr_lock);
+	for (unsigned i = 0; i < S8_XR_SURFACES; i++) {
+		if (s8_xr_id[i] != id)
+			continue;
+		if (t->_shadow.gpu == 0 && s8_mem_alloc(&t->_shadow, size, 256) != 0)
+			break;
+		if (t->_xrGen != s8_xr_gen[i]) {
+			uint64_t t0 = s8_now_ns();
+			struct s8_xr_job j = { t->_cpu, t->_rowBytes, t->_width, t->_height, NO, t->_shadow.cpu };
+			dispatch_apply_f(S8_XR_BANDS, dispatch_get_global_queue(0x21, 0), &j, s8_xr_band);
+			t->_xrGen = s8_xr_gen[i];
+			if (logged++ < 40)
+				s8_log("MTL surface %u %lux%lu copied to BGRA8 (sampled): %llu us", id, (unsigned long)t->_width,
+				    (unsigned long)t->_height, (unsigned long long)((s8_now_ns() - t0) / 1000));
+		}
+		gpu = t->_shadow.gpu;
+		break;
+	}
+	pthread_mutex_unlock(&s8_xr_lock);
+	return gpu;
 }
 
 int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
@@ -698,6 +742,18 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 		}
 	}
 	return out->gpu ? 0 : -1;
+}
+
+int s8_sampled_ref(S8Texture *t, struct s8d_texture *out)
+{
+	uint64_t copy = t != nil ? s8_xr_copy(t) : 0;
+	if (t != nil)
+		t->_xrDirect = copy == 0;
+	if (copy == 0)
+		return s8_texture_ref(t, out);
+	*out = (struct s8d_texture){ .gpu = copy, .width = (uint32_t)t->_width, .height = (uint32_t)t->_height,
+	    .row_bytes = (uint32_t)t->_rowBytes, .format = (uint32_t)t->_format, .depth = 1 };
+	return 0;
 }
 
 @implementation S8DepthStencilState

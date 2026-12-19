@@ -501,7 +501,7 @@ static void s8_shot(S8Texture *t)
 }
 
 void s8_shadow_refresh(void);
-void s8_xr_convert(S8Texture *t, BOOL to10);
+BOOL s8_xr_convert(S8Texture *t, BOOL to10);
 uint32_t IOSurfaceGetPixelFormat(void *surface);
 size_t IOSurfaceGetWidth(void *surface);
 size_t IOSurfaceGetHeight(void *surface);
@@ -647,8 +647,8 @@ static void s8_w30r_scale(S8Texture *s, S8Texture *d)
 		if (_passes[i].kind == 1)
 			s8_xr_convert(_passes[i].target, NO);
 	for (unsigned i = 0; i < _nheld; i++)
-		if ([_held[i] isKindOfClass:[S8Texture class]])
-			s8_xr_convert(_held[i], NO);
+		if ([_held[i] isKindOfClass:[S8Texture class]] && ((S8Texture *)_held[i])->_xrDirect)
+			((S8Texture *)_held[i])->_xrBack = s8_xr_convert(_held[i], NO);
 	for (unsigned i = 0; i < _npasses; i++) {
 		struct s8_pass *p = &_passes[i];
 		if (p->kind == 1) {
@@ -738,6 +738,11 @@ static void s8_w30r_scale(S8Texture *s, S8Texture *d)
 	for (unsigned i = 0; i < _npasses; i++)
 		if (_passes[i].kind == 1)
 			s8_xr_convert(_passes[i].target, YES);
+	for (unsigned i = 0; i < _nheld; i++)
+		if ([_held[i] isKindOfClass:[S8Texture class]] && ((S8Texture *)_held[i])->_xrBack) {
+			((S8Texture *)_held[i])->_xrBack = NO;
+			s8_xr_convert(_held[i], YES);
+		}
 	s8_draws_total += draws;
 	if (app)
 		for (unsigned i = 0; i < _npasses; i++) {
@@ -814,7 +819,7 @@ static void s8_bind_texture(struct s8d_cmdbuf *d, unsigned stage, NSUInteger ind
 	struct s8d_texture ref;
 	if (d == NULL)
 		return;
-	int ok = t != nil && s8_texture_ref(t, &ref) == 0;
+	int ok = t != nil && s8_sampled_ref(t, &ref) == 0;
 	s8_log_binding(stage, index, t, ok, &ref);
 	if (ok)
 		s8d_set_texture(d, stage, (unsigned)index, &ref);

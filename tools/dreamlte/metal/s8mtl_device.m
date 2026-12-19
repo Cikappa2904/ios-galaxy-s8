@@ -184,9 +184,10 @@ S8_FORWARDING
 	return [[S8Texture alloc] initWithDevice:self descriptor:desc];
 }
 
-/* CoreAnimation's compressed images: ASTC blocks in Apple's twiddled order,
- * decoded into a texture of ours. The length (a whole number of pages) says
- * which of the two orders it is; anything else keeps answering nil. */
+/* CoreAnimation's compressed images (poster snapshots, .atx files): ASTC
+ * blocks, decoded into a texture of ours. The length (a whole number of pages)
+ * says the order: plain rows, what iOS writes on this device, or one of
+ * Apple's twiddled ones; anything else keeps answering nil. */
 - (id)newTextureWithBytesNoCopy:(const void *)bytes length:(NSUInteger)length descriptor:(id)desc
     deallocator:(void (^)(void *, NSUInteger))dealloc
 {
@@ -194,18 +195,22 @@ S8_FORWARDING
 	unsigned bw = 0, bh = 0;
 	unsigned w = (unsigned)[desc width], h = (unsigned)[desc height], levels = (unsigned)[desc mipmapLevelCount];
 	uint64_t tiled = 0, morton = 0;
+	int is_linear = 0;
 	id t = nil;
 	if (bytes != NULL && w != 0 && h != 0 && s8_astc_block([desc pixelFormat], &bw, &bh, NULL)) {
 		unsigned x = (w + bw - 1) / bw, y = (h + bh - 1) / bh;
 		s8_astc_sizes(x, y, levels ? levels : 1, &tiled, &morton);
-		const uint64_t page = 16383;
+		const uint64_t page = 16383, linear = (uint64_t)x * y * 16;
+		is_linear = levels <= 1 && (length == linear || length == ((linear + 4095) & ~4095ull) ||
+		    length == ((linear + page) & ~page));
 		int is_tiled = length == tiled || length == ((tiled + page) & ~page);
 		int is_morton = length == morton || length == ((morton + page) & ~page);
-		uint8_t *rows = is_tiled || is_morton ? malloc((size_t)x * y * 16) : NULL;
-		if (rows != NULL && (t = [self newTextureWithDescriptor:desc]) != nil) {
+		uint8_t *rows = !is_linear && (is_tiled || is_morton) ? malloc((size_t)x * y * 16) : NULL;
+		if ((rows != NULL || is_linear) && (t = [self newTextureWithDescriptor:desc]) != nil) {
 			MTLRegion r = { { 0, 0, 0 }, { w, h, 1 } };
-			s8_astc_untwiddle(rows, bytes, x, y, !is_tiled);
-			[(S8Texture *)t replaceRegion:r mipmapLevel:0 slice:0 withBytes:rows bytesPerRow:x * 16
+			if (!is_linear)
+				s8_astc_untwiddle(rows, bytes, x, y, !is_tiled);
+			[(S8Texture *)t replaceRegion:r mipmapLevel:0 slice:0 withBytes:is_linear ? bytes : rows bytesPerRow:x * 16
 			    bytesPerImage:0];
 			if (dealloc != NULL)
 				dealloc((void *)bytes, length);
@@ -215,7 +220,7 @@ S8_FORWARDING
 	if (logged++ < 40)
 		s8_log("MTL no-copy texture %ux%u fmt %lu levels %u: %lu bytes (tiled %llu, morton %llu) %s", w, h,
 		    (unsigned long)[desc pixelFormat], levels, (unsigned long)length, tiled, morton,
-		    t != nil ? "decoded" : "REFUSED");
+		    t == nil ? "REFUSED" : is_linear ? "decoded (rows)" : "decoded");
 	return t;
 }
 

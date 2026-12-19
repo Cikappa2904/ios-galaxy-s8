@@ -126,6 +126,8 @@ id s8_forward(id self, SEL sel);
 	s8_mem _shadow;         /* GPU copy of texels the GPU cannot see (NoCopy buffers) */
 	NSUInteger _shadowSize;
 	struct s8_settle _settle;       /* what _shadow holds */
+	uint32_t _xrGen;        /* 'w30r' surface: which picture _shadow holds as BGRA8, 0 none */
+	BOOL _xrDirect, _xrBack; /* 'w30r' surface bound itself, not its copy; to 10 bits after this run */
 	BOOL _gpuClean;         /* render target: CPU caches already cleaned over it */
 }
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc;
@@ -156,6 +158,7 @@ id s8_forward(id self, SEL sel);
 /* The GPU view of a texture for the draw path (IOSurfaces are mapped into
  * a GPU window first). 0 when it has no GPU memory. */
 int s8_texture_ref(S8Texture *t, struct s8d_texture *out);
+int s8_sampled_ref(S8Texture *t, struct s8d_texture *out);      /* not for render targets */
 
 @interface S8DepthStencilState : _MTLDepthStencilState
 @end
