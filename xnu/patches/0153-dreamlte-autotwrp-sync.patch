@@ -1,0 +1,23 @@
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index a6829e1..103d89f 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -201,6 +201,7 @@ s8_stall_bt(void)
+  * "recovery", then the PMU software reset), so test boots need no hands.
+  */
+ extern void sweet_log_kick(void);
++extern int sync_internal(void);          /* bsd/vfs/vfs_syscalls.c: waits at most 5 s */
+ static uint32_t s8_autotwrp;
+ 
+ static void
+@@ -208,8 +209,10 @@ s8_reboot_to_recovery(void)
+ {
+ 	vm_offset_t pmu = ml_io_map(0x16480000UL, 0x1000);
+ 	printf("S8: rebooting into recovery (s8autotwrp)\n");
++	sync_internal();                        /* USERDATA: what iOS changed since its last sync */
+ 	sweet_log_kick();
+ 	IOSleep(3000);
++	sync_internal();
+ 	sweet_log_kick();
+ 	IOSleep(3000);
+ 	if (pmu) {
