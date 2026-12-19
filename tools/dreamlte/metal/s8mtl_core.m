@@ -294,6 +294,15 @@ unsigned s8_format_bpp(NSUInteger f)
 	case MTLPixelFormatBGRA10_XR:
 		return 8;
 	default:
+		/* the plain formats by number (MTLPixelFormat) */
+		if (f >= 10 && f <= 14)
+			return 1;
+		if ((f >= 20 && f <= 43))
+			return 2;
+		if ((f >= 103 && f <= 115) || f == 552 || f == 553)
+			return 8;
+		if (f >= 123 && f <= 125)
+			return 16;
 		return 4;       /* logged by the caller */
 	}
 }

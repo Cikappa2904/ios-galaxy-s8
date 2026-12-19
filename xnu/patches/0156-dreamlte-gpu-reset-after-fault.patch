@@ -1,0 +1,184 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 2721b76..59de24a 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1486,6 +1486,71 @@ s8gpu_flush_tlb(void)
+ 	s8gpu_wait(S8GPU_AS0 + 0x28, 1, 0, 100000);
+ }
+ 
++/* Soft reset (hard if that fails), then power for L2, tiler and shader cores. */
++static bool
++s8gpu_power_up(void)
++{
++	s8gpu_wr(0x024, 0xffffffffu);                   /* GPU_IRQ_CLEAR */
++	s8gpu_wr(0x030, 1);                             /* SOFT_RESET */
++	bool reset = s8gpu_wait(0x020, 1u << 8, 1u << 8, 100000);
++	if (!reset) {
++		s8gpu_wr(0x030, 2);                     /* HARD_RESET */
++		reset = s8gpu_wait(0x020, 1u << 8, 1u << 8, 100000);
++	}
++	s8gpu_wr(0x024, 0xffffffffu);
++	uint32_t l2 = s8gpu_rd(0x120), tiler = s8gpu_rd(0x110);
++	s8gpu_shaders = s8gpu_rd(0x100);
++	s8gpu_wr(0x1a0, l2);
++	bool l2_on = s8gpu_wait(0x160, l2, l2, 100000);
++	s8gpu_wr(0x190, tiler);
++	bool tiler_on = s8gpu_wait(0x150, tiler, tiler, 100000);
++	s8gpu_wr(0x180, s8gpu_shaders);
++	bool sh_on = s8gpu_wait(0x140, s8gpu_shaders, s8gpu_shaders, 100000);
++	if (!(reset && l2_on && tiler_on && sh_on)) {
++		IOLog("S8 GPU: power up reset=%d l2=%d tiler=%d shaders=%d\n", reset, l2_on, tiler_on, sh_on);
++		return false;
++	}
++	return true;
++}
++
++/* Address space 0 on the page tables. */
++static bool
++s8gpu_as_on(void)
++{
++	__builtin_arm_dsb(0xf);
++	s8gpu_wr(S8GPU_AS0 + 0x00, (uint32_t)S8GPU_PT_PA);     /* AS_TRANSTAB */
++	s8gpu_wr(S8GPU_AS0 + 0x04, (uint32_t)(S8GPU_PT_PA >> 32));
++	s8gpu_wr(S8GPU_AS0 + 0x08, 0x88888888u);        /* AS_MEMATTR: all impl. defined */
++	s8gpu_wr(S8GPU_AS0 + 0x0c, 0x88888888u);
++	s8gpu_wr(S8GPU_AS0 + 0x30, 6);                  /* AS_TRANSCFG: AARCH64_4K */
++	s8gpu_wr(S8GPU_AS0 + 0x34, 0);
++	s8gpu_wr(S8GPU_AS0 + 0x18, 1);                  /* AS_COMMAND_UPDATE */
++	return s8gpu_wait(S8GPU_AS0 + 0x28, 1, 0, 100000);
++}
++
++/*
++ * After a job that faulted in the MMU or never ended (boot demo4: a read at
++ * address 0 by the Photos app). The address space stays stopped on such a
++ * fault, also after the job's hard stop, so every later job of every program
++ * timed out until the GPU was given up. Reset as panfrost and kbase do: the
++ * memory and the page tables are ours and survive. Under s8gpu_lock.
++ */
++static unsigned s8gpu_resets;
++
++static bool
++s8gpu_recover(const char *why)
++{
++	uint64_t t0 = mach_absolute_time(), ns;
++	bool ok = s8gpu_power_up() && s8gpu_as_on();
++	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, 0xffffffffu);
++	s8gpu_wr(0x2004, 0xffffffffu);                  /* MMU_IRQ_CLEAR */
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	if (s8gpu_resets++ < 40 || !ok) {
++		IOLog("S8 GPU: reset %u after %s: %s, %llu us\n", s8gpu_resets, why, ok ? "ok" : "FAILED", ns / 1000);
++	}
++	return ok;
++}
++
+ static void
+ s8gpu_init(void)
+ {
+@@ -1509,18 +1574,7 @@ s8gpu_init(void)
+ 	for (unsigned i = 0; i < S8GPU_ALLOCS; i++) {
+ 		s8gpu_alloc[i].client = -1;
+ 	}
+-	s8gpu_wr(0x024, 0xffffffffu);                   /* GPU_IRQ_CLEAR */
+-	s8gpu_wr(0x030, 1);                             /* SOFT_RESET */
+-	bool reset = s8gpu_wait(0x020, 1u << 8, 1u << 8, 100000);
+-	s8gpu_wr(0x024, 0xffffffffu);
+-	uint32_t l2 = s8gpu_rd(0x120), tiler = s8gpu_rd(0x110);
+-	s8gpu_shaders = s8gpu_rd(0x100);
+-	s8gpu_wr(0x1a0, l2);
+-	bool l2_on = s8gpu_wait(0x160, l2, l2, 100000);
+-	s8gpu_wr(0x190, tiler);
+-	bool tiler_on = s8gpu_wait(0x150, tiler, tiler, 100000);
+-	s8gpu_wr(0x180, s8gpu_shaders);
+-	bool sh_on = s8gpu_wait(0x140, s8gpu_shaders, s8gpu_shaders, 100000);
++	bool power = s8gpu_power_up();
+ 	s8gpu_blob = (volatile uint32_t *)ml_io_map(S8_BLIT_BASE_PA, S8_BLIT_SIZE);
+ 	s8gpu_pt = (volatile uint64_t *)ml_io_map(S8GPU_PT_PA, S8GPU_PT_PAGES * 4096);
+ 	if (s8gpu_blob == NULL || s8gpu_pt == NULL) {
+@@ -1534,24 +1588,16 @@ s8gpu_init(void)
+ 	bool mapped = s8gpu_map(S8_BLIT_BASE_PA, S8_BLIT_BASE_PA, S8_BLIT_SIZE) &&
+ 	    s8gpu_map(S8GPU_PANEL_PA, S8GPU_PANEL_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL) &&
+ 	    s8gpu_map(SWEET_FB_BUF2_PA, SWEET_FB_BUF2_PA, (S8GPU_PANEL_SIZE + 4095) & ~4095ULL);
+-	__builtin_arm_dsb(0xf);
+-	s8gpu_wr(S8GPU_AS0 + 0x00, (uint32_t)S8GPU_PT_PA);     /* AS_TRANSTAB */
+-	s8gpu_wr(S8GPU_AS0 + 0x04, (uint32_t)(S8GPU_PT_PA >> 32));
+-	s8gpu_wr(S8GPU_AS0 + 0x08, 0x88888888u);        /* AS_MEMATTR: all impl. defined */
+-	s8gpu_wr(S8GPU_AS0 + 0x0c, 0x88888888u);
+-	s8gpu_wr(S8GPU_AS0 + 0x30, 6);                  /* AS_TRANSCFG: AARCH64_4K */
+-	s8gpu_wr(S8GPU_AS0 + 0x34, 0);
+-	s8gpu_wr(S8GPU_AS0 + 0x18, 1);                  /* AS_COMMAND_UPDATE */
+-	bool as_on = mapped && s8gpu_wait(S8GPU_AS0 + 0x28, 1, 0, 100000);
++	bool as_on = mapped && s8gpu_as_on();
+ 	for (unsigned i = 0; i < S8_BLIT_SIZE / 4; i++) {
+ 		uint32_t w;
+ 		memcpy(&w, s8_blit_blob + i * 4, 4);
+ 		s8gpu_blob[i] = w;
+ 	}
+ 	__builtin_arm_dsb(0xf);
+-	s8gpu_ready = reset && l2_on && tiler_on && sh_on && as_on;
+-	IOLog("S8 GPU: Mali-G71 0x%x reset=%d l2=%d tiler=%d shaders=0x%x/%d as0=%d pt=%u -> %s (blob 0x%llx)\n",
+-	    s8gpu_rd(0x000), reset, l2_on, tiler_on, s8gpu_shaders, sh_on, as_on, s8gpu_pt_used,
++	s8gpu_ready = power && as_on;
++	IOLog("S8 GPU: Mali-G71 0x%x power=%d shaders=0x%x as0=%d pt=%u -> %s (blob 0x%llx)\n",
++	    s8gpu_rd(0x000), power, s8gpu_shaders, as_on, s8gpu_pt_used,
+ 	    s8gpu_ready ? "GPU present on" : "CPU present", S8_BLIT_BASE_PA);
+ }
+ 
+@@ -1735,6 +1781,7 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 	}
+ 	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, (1u << 16) | 1u);
+ 	if ((irq & 1u) && !(irq & (1u << 16))) {
++		s8gpu_errors = 0;                       /* three in a row turn it off */
+ 		if ((++s8gpu_frames % 300) == 1) {
+ 			IOLog("S8 GPU: %u frames presented by the GPU (%ux%u stride %u at 0x%llx)\n",
+ 			    s8gpu_frames, w, h, bpr, pa);
+@@ -1744,7 +1791,7 @@ s8gpu_present_locked(IOMemoryDescriptor *md, uint32_t id, uint64_t off, uintptr_
+ 	IOLog("S8 GPU: present failed irq=0x%x js0 status=0x%x job exc=0x%x as0 fault=0x%x addr=0x%x\n",
+ 	    irq, s8gpu_rd(S8GPU_JS0 + 0x24), s8gpu_blob[S8_BLIT_JOB / 4], s8gpu_rd(S8GPU_AS0 + 0x1c),
+ 	    s8gpu_rd(S8GPU_AS0 + 0x20));
+-	if (++s8gpu_errors >= 3) {
++	if (!s8gpu_recover("a failed present") || ++s8gpu_errors >= 3) {
+ 		s8gpu_ready = false;
+ 		IOLog("S8 GPU: GPU present off after %u errors; CPU present\n", s8gpu_errors);
+ 	}
+@@ -1883,6 +1930,8 @@ s8gpu_user_submit(struct s8mali_submit *job, unsigned n)
+ 		wait |= 1u << k;
+ 	}
+ 	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, all);
++	s8gpu_wr(0x2004, 0xffffffffu);                  /* MMU_IRQ_CLEAR */
++	bool mmu = false;
+ 	for (unsigned k = 0; k < n; k++) {
+ 		uint32_t js = S8GPU_JS0 + 0x80 * job[k].slot;
+ 		s8gpu_wr(js + 0x40, (uint32_t)job[k].jc);       /* JS_HEAD_NEXT */
+@@ -1906,6 +1955,11 @@ s8gpu_user_submit(struct s8mali_submit *job, unsigned n)
+ 		if (wait == 0) {
+ 			break;
+ 		}
++		/* MMU_IRQ_RAWSTAT, AS 0 page or bus fault: the job will not end */
++		if ((s8gpu_rd(0x2000) & 0x10001u) != 0) {
++			mmu = true;
++			break;
++		}
+ 		if (i < 1200) {
+ 			IODelay(10);
+ 		} else {
+@@ -1926,7 +1980,8 @@ s8gpu_user_submit(struct s8mali_submit *job, unsigned n)
+ 		s->as_fault_addr = addr;
+ 		if (wait & (1u << k)) {
+ 			s8gpu_wr(js + 0x60, 3);                 /* JS_COMMAND_HARD_STOP */
+-			s8gpu_wait(S8GPU_JOB_IRQ_RAWSTAT, bits[k], bits[k], 100000);
++			/* stuck in the MMU it does not stop: the reset below ends it */
++			s8gpu_wait(S8GPU_JOB_IRQ_RAWSTAT, bits[k] & 0xffff0000u, bits[k] & 0xffff0000u, mmu ? 100 : 100000);
+ 			s->result = 2;
+ 		} else {
+ 			s->result = (irq & bits[k] & 0xffff0000u) ? 1 : 0;
+@@ -1939,6 +1994,10 @@ s8gpu_user_submit(struct s8mali_submit *job, unsigned n)
+ 	}
+ 	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, all);
+ 	s8gpu_wr(0x2004, 0xffffffffu);                  /* MMU_IRQ_CLEAR */
++	if ((wait != 0 || mmu) && !s8gpu_recover(mmu ? "an MMU fault" : "a job timeout")) {
++		s8gpu_ready = false;
++		IOLog("S8 GPU: no reset, GPU off; CPU present\n");
++	}
+ 	return 0;
+ }
+ 

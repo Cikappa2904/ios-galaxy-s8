@@ -46,6 +46,7 @@ static uint8_t *shadow;                 /* memory as last recorded */
 static uint8_t chunk_page[S8T_SIZE / 4096];
 static const char *label_prefix;        /* list mode: "<probe> " */
 
+int s8_diag_enabled(void) { return 1; }
 void s8_log(const char *fmt, ...)
 {
 	va_list ap;

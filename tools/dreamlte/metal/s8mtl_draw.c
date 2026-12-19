@@ -69,6 +69,7 @@
  * Settings cells whole, half or missing with right geometry; panfrost uses
  * 128 MiB on the same GPU, budgeting the bins against all of it).
  * backboardd gets 128 MiB, other processes 32; boot-arg s8heap=MiB. */
+#define S8_ZEROS (0x100000 + 0x10000)
 #define S8_TILER_HEAP   (s8g.heap_size)
 #define S8_TILE_SIZE    (16 * 16)
 #define S8_CHUNK        (1u << 20)
@@ -278,6 +279,7 @@ static struct {
 	s8_mem tls;
 	uint32_t tls_per_thread;        /* the size tls was made for */
 	s8_mem statics;                 /* sample positions, null texture */
+	s8_mem zeros;                   /* what an unbound device buffer reads */
 	uint64_t null_texture_desc;     /* the 1x1 texture descriptor */
 	uint64_t sample_positions;
 	struct s8_arena pipelines;      /* per-pipeline constant memory */
@@ -610,7 +612,7 @@ int s8d_init(void)
 	s8g.shaders = calloc(s8g.count, sizeof(*s8g.shaders));
 	s8g.parsed = calloc(s8g.count, 1);
 	if (s8_mem_alloc(&s8g.tiler_heap, S8_TILER_HEAP, 4096) != 0 ||
-	    s8_mem_alloc(&s8g.statics, 4096, 4096) != 0) {
+	    s8_mem_alloc(&s8g.statics, 4096, 4096) != 0 || s8_mem_alloc(&s8g.zeros, S8_ZEROS, 4096) != 0) {
 		s8_log("MTL draw: no GPU memory for the tiler heap");
 		goto out;
 	}
@@ -697,6 +699,10 @@ static enum pipe_format s8_pixel_format(uint32_t mtl)
 	case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
 	case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
 	case 105: return PIPE_FORMAT_R32G32_FLOAT;
+	case 20: return PIPE_FORMAT_R16_UNORM;
+	case 60: return PIPE_FORMAT_R16G16_UNORM;
+	case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;        /* Photos: 16-bit PNGs (screenshots) */
+	case 112: return PIPE_FORMAT_R16G16B16A16_SNORM;
 	case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
 	case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
 	case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;
@@ -1843,6 +1849,13 @@ static uint64_t s8_sampler_table(struct s8d_cmdbuf *cb, struct s8_stage_state *s
 	return d.gpu;
 }
 
+/*
+ * Address 0 for an unbound device buffer stopped the GPU: PhotosUICore's
+ * vertex_main reads the texture infos (buffer 5, 40 bytes per sprite) also
+ * for sprites without a texture, where the app binds none (boot demo4: MMU
+ * fault at 0 in the app's first command buffer). Reads of zeros instead.
+ */
+
 /* UBO table: Metal buffers 0..27, the shader's tables, function constants,
  * device buffer addresses and the system values. */
 static uint64_t s8_ubo_table(struct s8d_cmdbuf *cb, struct s8_stage_state *s, const struct s8_shader *sh,
@@ -1857,7 +1870,7 @@ static uint64_t s8_ubo_table(struct s8d_cmdbuf *cb, struct s8_stage_state *s, co
 			return 0;
 		uint64_t *addr = a.cpu;
 		for (unsigned i = 0; i < S8D_MAX_BUFFERS; i++)
-			addr[i] = s->buffers[i].set ? s->buffers[i].gpu : 0;
+			addr[i] = s->buffers[i].set && s->buffers[i].gpu ? s->buffers[i].gpu : s8g.zeros.gpu;
 		s->addrs = a.gpu;
 	}
 	struct mali_uniform_buffer_packed *ubo = d.cpu;
@@ -2508,7 +2521,8 @@ static int s8_dump_wanted(uint64_t size)
 static void s8_dump(uint64_t jc, unsigned slot, uint64_t vt, uint64_t fault)
 {
 	static int done;
-	if (done++)
+	/* s8diag=1 only: 24000 lines took minutes and the log's older half */
+	if (!s8_diag_enabled() || done++)
 		return;
 	uint64_t gpu[64], size[64];
 	void *cpu[64];

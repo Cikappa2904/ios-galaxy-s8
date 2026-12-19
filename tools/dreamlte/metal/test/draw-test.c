@@ -30,6 +30,7 @@ static int pairs, submits, failures;
 static uint64_t region_gpu[64], region_size[64];
 static unsigned nregions;
 
+int s8_diag_enabled(void) { return 1; }
 void s8_log(const char *fmt, ...)
 {
 	va_list ap;
