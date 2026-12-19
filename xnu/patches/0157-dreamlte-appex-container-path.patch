@@ -1,5 +1,5 @@
 diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
-index 3ad4f13..9e1a683 100644
+index 3ad4f13..8919806 100644
 --- a/bsd/kern/sweet_amfi.c
 +++ b/bsd/kern/sweet_amfi.c
 @@ -30,9 +30,11 @@
@@ -41,7 +41,7 @@ index 3ad4f13..9e1a683 100644
 +			return err;
 +		}
 +		t = proc_find(a[0] ? (int)a[0] : proc_pid(p));
-+		if (t == PROC_NULL) {
++		if (t == NULL) {
 +			return ENOENT;
 +		}
 +		vp = proc_getexecutablevnode(t);        /* iocount held */
