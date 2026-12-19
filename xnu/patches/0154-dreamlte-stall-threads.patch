@@ -1,0 +1,106 @@
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index 103d89f..743bf5b 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -113,10 +113,37 @@ s8_top_tasks(void)
+ 
+ /*
+  * Where an app that never shows its window waits: the Phone app stopped
+- * 0.15 s after its launch (boot fluid2), without a crash. The main thread's
+- * user stack, if it is blocked, at the first three ticks after these apps
+- * appear. Addresses include the shared cache slide, as in the CRASH lines.
++ * 0.15 s after its launch (boot fluid2), without a crash. The user stacks of
++ * the blocked threads at the first three ticks after these apps appear: the
++ * main thread each time, the others (what it may wait for) at the second.
++ * Addresses include the shared cache slide, as in the CRASH lines.
+  */
++#define S8_STALL_THREADS 32
++
++static void
++s8_stall_thread(const char *app, int pid, unsigned tick, unsigned idx, thread_t thread)
++{
++	uintptr_t bt[24];
++	bool blocked = (thread->state & TH_WAIT) != 0;
++
++	printf("S8STALL %s[%d] %u %s%u %s\n", app, pid, tick, idx == 0 ? "main" : "t", idx,
++	    blocked ? "waits" : "runs");
++	if (!blocked) {
++		return;
++	}
++	struct backtrace_control ctl = BTCTL_INIT;
++	ctl.btc_user_thread = thread;
++	unsigned n = backtrace_user(bt, 24, &ctl, NULL);
++	for (unsigned i = 0; i < n; i += 6) {
++		char line[200];
++		int len = snprintf(line, sizeof(line), "S8STALL %s t%u bt%u", app, idx, i);
++		for (unsigned k = i; k < n && k < i + 6; k++) {
++			len += snprintf(line + len, sizeof(line) - (size_t)len, " 0x%llx", (uint64_t)bt[k]);
++		}
++		printf("%s\n", line);
++	}
++}
++
+ static void
+ s8_stall_bt(void)
+ {
+@@ -155,40 +182,37 @@ s8_stall_bt(void)
+ 			seen[a].pid = pid;
+ 			seen[a].n = 0;
+ 		}
+-		thread_t thread = THREAD_NULL;
+-		if (seen[a].n++ < 3) {
++		thread_t threads[S8_STALL_THREADS];
++		unsigned nthreads = 0;
++		if (seen[a].n < 3) {
++			unsigned want = ++seen[a].n == 2 ? S8_STALL_THREADS : 1;
++			thread_t thread;
+ 			task_lock(found);
+-			if (found->active && !queue_empty(&found->threads)) {
+-				thread = (thread_t)queue_first(&found->threads);        /* the oldest: main */
+-				thread_reference(thread);
++			if (found->active) {
++				/* the oldest first: main */
++				queue_iterate(&found->threads, thread, thread_t, task_threads) {
++					if (nthreads == want) {
++						break;
++					}
++					thread_reference(thread);
++					threads[nthreads++] = thread;
++				}
+ 			}
+ 			task_unlock(found);
+ 		}
+-		if (thread != THREAD_NULL) {
+-			uintptr_t bt[24];
++		if (nthreads != 0) {
+ 			uint64_t slide = 0;
+ 			vm_shared_region_t sr = vm_shared_region_get(found);
+ 			if (sr != NULL) {
+ 				slide = sr->sr_slide;
+ 				vm_shared_region_deallocate(sr);
+ 			}
+-			bool blocked = (thread->state & TH_WAIT) != 0;
+-			printf("S8STALL %s[%d] %u main %s slide 0x%llx mh 0x%llx\n", apps[a], pid, seen[a].n,
+-			    blocked ? "waits" : "runs", slide, (uint64_t)found->mach_header_vm_address);
+-			if (blocked) {
+-				struct backtrace_control ctl = BTCTL_INIT;
+-				ctl.btc_user_thread = thread;
+-				unsigned n = backtrace_user(bt, 24, &ctl, NULL);
+-				for (unsigned i = 0; i < n; i += 6) {
+-					char line[200];
+-					int len = snprintf(line, sizeof(line), "S8STALL %s bt%u", apps[a], i);
+-					for (unsigned k = i; k < n && k < i + 6; k++) {
+-						len += snprintf(line + len, sizeof(line) - (size_t)len, " 0x%llx", (uint64_t)bt[k]);
+-					}
+-					printf("%s\n", line);
+-				}
++			printf("S8STALL %s[%d] %u slide 0x%llx mh 0x%llx threads %u\n", apps[a], pid, seen[a].n,
++			    slide, (uint64_t)found->mach_header_vm_address, nthreads);
++			for (unsigned i = 0; i < nthreads; i++) {
++				s8_stall_thread(apps[a], pid, seen[a].n, i, threads[i]);
++				thread_deallocate(threads[i]);
+ 			}
+-			thread_deallocate(thread);
+ 		}
+ 		task_deallocate(found);
+ 	}
