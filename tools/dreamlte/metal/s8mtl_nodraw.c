@@ -59,3 +59,19 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 	(void)cb; (void)prim; (void)start; (void)count; (void)n; (void)isz; (void)ig; (void)ic;
 }
 int s8d_pass_execute(struct s8d_cmdbuf *cb, int pass, int next) { (void)cb; (void)pass; (void)next; return -1; }
+
+#include "s8mtl_astc.h"
+int s8_astc_block(unsigned long f, unsigned *w, unsigned *h, int *srgb) { (void)f; (void)w; (void)h; (void)srgb; return 0; }
+void s8_astc_decode(uint8_t *d, unsigned ds, const uint8_t *s, unsigned ss, unsigned w, unsigned h, unsigned long f)
+{
+	(void)d; (void)ds; (void)s; (void)ss; (void)w; (void)h; (void)f;
+}
+void s8_astc_sizes(unsigned w, unsigned h, unsigned l, uint64_t *t, uint64_t *m)
+{
+	(void)w; (void)h; (void)l;
+	*t = *m = 0;
+}
+void s8_astc_untwiddle(uint8_t *d, const uint8_t *s, unsigned w, unsigned h, int m)
+{
+	(void)d; (void)s; (void)w; (void)h; (void)m;
+}

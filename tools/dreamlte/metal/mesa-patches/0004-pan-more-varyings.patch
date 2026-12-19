@@ -1,0 +1,14 @@
+--- a/src/panfrost/util/pan_ir.h	2026-12-19 18:58:47.192199003 +0100
++++ b/src/panfrost/util/pan_ir.h	2026-12-19 18:58:47.201858590 +0100
+@@ -57,7 +57,10 @@
+ /* Maximum number of attribute descriptors required for varyings. These include
+  * up to MAX_VARYING source level varyings plus a descriptor each non-GENERAL
+  * special varying */
+-#define PAN_MAX_VARYINGS (MAX_VARYING + PAN_VARY_MAX - 1)
++/* S8: air2nir numbers varyings by location (VARYING_SLOT_VAR0 is 32), so the
++ * seventh and later ones wrote past the table into info.push, and the GPU
++ * preloaded uniforms from address 0 (PhotosUICore's vertex_main). */
++#define PAN_MAX_VARYINGS 96
+ 
+ /* Special attribute slots for vertex builtins. Sort of arbitrary but let's be
+  * consistent with the blob so we can compare traces easier. */

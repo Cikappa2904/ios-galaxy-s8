@@ -227,6 +227,47 @@ int main(int argc, char **argv)
 		printf("==== overlap: %d jobs, %d pairs\n", submits - before, pairs);
 		s8d_cmdbuf_free(cb);
 	}
+	/* S8_PHOTOS=KEY: PhotosUICore's sprite draw as 0x1a501406c issues it (its
+	 * shaders must be in the cache); S8_PHOTOS_IMG=FILE saves the memory. */
+	if (getenv("S8_PHOTOS")) {
+		struct s8d_pipeline_desc q = { 0 };
+		q.vs_name = "vertex_main";
+		q.fs_name = "fragment_main";
+		q.vs_constants = q.fs_constants = getenv("S8_PHOTOS");
+		q.color_format = 80;
+		q.write_mask = 0xf;
+		struct s8d_pipeline *pp = s8d_pipeline_new(&q, 7);
+		static const unsigned len[7] = { 272, 54 * 12, 3 * 4, 8 * 20, 8 * 160, 3 * 48, 4 * 16 };
+		s8_mem b[7];
+		struct s8d_cmdbuf *cb = s8d_cmdbuf_new();
+		double clear[4] = { 0, 0, 1, 1 };
+		int pass = s8d_pass_begin(cb, &rt, 2, clear);
+		for (int k = 0; k < 7; k++) {
+			s8_mem_alloc(&b[k], len[k], 256);
+			memset(b[k].cpu, 0, len[k]);
+			printf("==== photos buffer %d at 0x%llx\n", k, (unsigned long long)b[k].gpu);
+			s8d_set_buffer(cb, S8D_STAGE_VERTEX, k, b[k].gpu, b[k].cpu, len[k]);
+		}
+		s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, b[0].cpu, 272);
+		s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 1, b[0].cpu, 32);
+		s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &tex);
+		s8_mem cube;
+		s8_mem_alloc(&cube, 64 * 16 * 16, 64);
+		struct s8d_texture cubetex = { cube.gpu, 16, 16, 64, 70, 16 };  /* a colour cube */
+		s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 2, &cubetex);
+		s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+		s8d_set_viewport(cb, 0, 0, 256, 128, 0, 1);
+		s8d_set_pipeline(cb, pp);
+		s8d_draw(cb, 3, 0, 54, 3, 0, 0, NULL);
+		s8d_pass_end(cb);
+		if (pp == NULL || s8d_pass_execute(cb, pass, -1) != 0)
+			failures++;
+		if (getenv("S8_PHOTOS_IMG")) {
+			FILE *f = fopen(getenv("S8_PHOTOS_IMG"), "wb");
+			fwrite(mem, 1, used, f);
+			fclose(f);
+		}
+	}
 	printf("==== %d submits, %d failures\n", submits, failures);
 	return failures ? 1 : 0;
 }

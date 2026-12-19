@@ -28,6 +28,13 @@ if [[ -n ${S8_MESA_LIB:-} ]]; then
 		-Wno-macro-redefined -Wno-ignored-qualifiers -fno-stack-protector -DNDEBUG \
 		-c "$(printf '%q' "$here/s8mtl_draw.c")" -o "$(printf '%q' "$o")"
 	objs+=("$o" "$S8_MESA_LIB")
+	# Mesa's source tree, from the library's flags
+	mesa=$(grep -o -- '-I[^ ]*/src/util' "${S8_MESA_LIB%.a}.flags" | head -1 | sed 's/^-I//; s,/util$,,')
+	o=$out/obj/s8mtl_astc.o
+	"$clang" -x c++ -target arm64-apple-ios16.0 -isysroot "$sdk" -std=c++17 -O2 -w -fno-exceptions -fno-rtti \
+		-fno-stack-protector -I"$mesa" "-DS8_ASTC_DECODER=\"$mesa/mesa/main/texcompress_astc.cpp\"" \
+		-c "$here/s8mtl_astc.cpp" -o "$o"
+	objs+=("$o")
 	libs=("$sdk/usr/lib/libSystem.tbd")
 else
 	# no draw path: answer the draw interface with "unavailable"

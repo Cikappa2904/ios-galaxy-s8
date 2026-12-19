@@ -361,6 +361,11 @@ static int s8_parse_shader(struct s8_shader *s, const uint8_t *b, uint32_t size)
 		return -1;
 	for (unsigned i = 0; i < nw; i++)
 		s->rsd.opaque[i] = U32();
+	/* Preload.uniform_count (bits 15-21) of both programs: the draws pass no
+	 * push constants, so a count is an MMU fault at 0 (archives made before
+	 * mesa-patches/0004 have some). */
+	s->rsd.opaque[12] &= ~(0x7fu << 15);
+	s->rsd.opaque[13] &= ~(0x7fu << 15);
 	s->ptr_word = U32();
 	s->nconst = U32();
 	if (s->nconst > 256)
@@ -1732,10 +1737,11 @@ static void s8_pack_texture(void *desc, void *surface, uint64_t surface_gpu, con
 	pan_cast_and_pack(surface, SURFACE_WITH_STRIDE, cfg) {
 		cfg.pointer = t->gpu;
 		cfg.row_stride = t->row_bytes;
-		cfg.surface_stride = 0;
+		cfg.surface_stride = t->depth > 1 ? t->row_bytes * t->height : 0;
 	}
 	pan_pack((struct mali_texture_packed *)desc, TEXTURE, cfg) {
-		cfg.dimension = MALI_TEXTURE_DIMENSION_2D;
+		/* 3D: PhotosUICore's colour cubes */
+		cfg.dimension = t->depth > 1 ? MALI_TEXTURE_DIMENSION_3D : MALI_TEXTURE_DIMENSION_2D;
 		cfg.format = GENX(pan_format_from_pipe_format)(pf)->hw;
 		cfg.width = t->width;
 		cfg.height = t->height;
@@ -1744,7 +1750,7 @@ static void s8_pack_texture(void *desc, void *surface, uint64_t surface_gpu, con
 		cfg.levels = 1;
 		cfg.surfaces = surface_gpu;
 		cfg.array_size = 1;
-		cfg.depth = 1;
+		cfg.depth = t->depth > 1 ? t->depth : 1;
 	}
 }
 
@@ -1849,12 +1855,7 @@ static uint64_t s8_sampler_table(struct s8d_cmdbuf *cb, struct s8_stage_state *s
 	return d.gpu;
 }
 
-/*
- * Address 0 for an unbound device buffer stopped the GPU: PhotosUICore's
- * vertex_main reads the texture infos (buffer 5, 40 bytes per sprite) also
- * for sprites without a texture, where the app binds none (boot demo4: MMU
- * fault at 0 in the app's first command buffer). Reads of zeros instead.
- */
+/* An unbound device buffer reads zeros: address 0 is an MMU fault. */
 
 /* UBO table: Metal buffers 0..27, the shader's tables, function constants,
  * device buffer addresses and the system values. */

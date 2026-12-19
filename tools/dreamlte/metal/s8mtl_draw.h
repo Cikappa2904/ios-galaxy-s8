@@ -27,6 +27,7 @@ struct s8d_texture {
 	uint32_t width, height;
 	uint32_t row_bytes;
 	uint32_t format;                /* MTLPixelFormat */
+	uint32_t depth;                 /* > 1: 3D, slices of row_bytes * height */
 };
 
 struct s8d_sampler {

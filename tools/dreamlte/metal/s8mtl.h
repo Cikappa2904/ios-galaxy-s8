@@ -19,6 +19,7 @@
 #include "s8mtl_draw.h"
 
 /* Bytes per pixel of a MTLPixelFormat (0 = unknown/compressed). */
+#include "s8mtl_astc.h"
 unsigned s8_format_bpp(NSUInteger format);
 /* Calls a Metal deallocator block (void (^)(void *pointer, NSUInteger length)). */
 void s8_call_deallocator(id block, void *pointer, NSUInteger length);
@@ -131,6 +132,8 @@ id s8_forward(id self, SEL sel);
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc iosurface:(void *)surface plane:(NSUInteger)plane;
 - (instancetype)initWithDevice:(id)device descriptor:(id)desc buffer:(S8Buffer *)buffer
     offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bpr;
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+    withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi;
 @end
 
 /* A heap is bookkeeping only: each resource made from it gets its own GPU
@@ -190,7 +193,8 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out);
  * on the CPU. */
 struct s8_pass {
 	int kind;               /* 1 render, 2 blit copy buffer, 3 blit copy texture,
-				 * 4 CPU rescale of a 'w30r' surface (VideoToolbox kernel) */
+				 * 4 CPU rescale of a 'w30r' surface (VideoToolbox kernel),
+				 * 5 blit buffer to texture: size, dstOff = bytes per row, image */
 	int gpu;                /* render: s8d pass index, -1 none */
 	id target;              /* S8Texture, retained */
 	NSUInteger load;
@@ -200,6 +204,7 @@ struct s8_pass {
 	NSUInteger srcOff, dstOff, size;
 	MTLOrigin so, dO;
 	MTLSize sz;
+	NSUInteger slice, level;
 };
 
 @interface S8CommandBuffer : _MTLCommandBuffer <MTLCommandBufferSPI> {

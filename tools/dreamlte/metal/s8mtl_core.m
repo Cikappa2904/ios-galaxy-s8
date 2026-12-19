@@ -294,6 +294,8 @@ unsigned s8_format_bpp(NSUInteger f)
 	case MTLPixelFormatBGRA10_XR:
 		return 8;
 	default:
+		if (s8_astc_block(f, NULL, NULL, NULL))
+			return 4;       /* kept decoded, as RGBA8 (s8mtl_astc.cpp) */
 		/* the plain formats by number (MTLPixelFormat) */
 		if (f >= 10 && f <= 14)
 			return 1;

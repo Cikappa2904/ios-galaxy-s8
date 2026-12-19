@@ -2533,6 +2533,11 @@ int main(int argc, char **argv)
 	if (dump)
 		pan_shader_disassemble(stderr, binary.data, binary.size, gpu_id, false);
 
+	/* Nothing is pushed (pushable_ubos 0) and the driver gives the GPU no
+	 * push constants: a count here means a fault at address 0. */
+	if (info.push.count != 0)
+		fail("push constants: " + std::to_string(info.push.count) + " words");
+
 	std::vector<uint32_t> w;
 	auto put = [&](uint32_t v) { w.push_back(v); };
 	put(0x48533853); /* "S8SH" */

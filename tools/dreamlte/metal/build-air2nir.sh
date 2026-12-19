@@ -14,7 +14,8 @@ for p in "$here"/mesa-patches/*.patch; do
 	echo "applied $(basename "$p")"
 done
 ninja -C "$bld" src/panfrost/lib/libpanfrost_lib.a src/panfrost/lib/libpan-arch-v6.a \
-	src/panfrost/compiler/libpanfrost_bifrost.a src/compiler/nir/libnir.a src/util/libmesa_util.a >/dev/null
+	src/panfrost/compiler/libpanfrost_bifrost.a src/panfrost/util/libpanfrost_util.a \
+	src/panfrost/midgard/libpanfrost_midgard.a src/compiler/nir/libnir.a src/util/libmesa_util.a >/dev/null
 # Mesa's own flags for its v6 objects (defines, HAVE_* probes, includes).
 flags=$(python3 - "$bld" <<'PY'
 import json, shlex, sys, os

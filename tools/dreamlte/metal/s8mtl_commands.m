@@ -706,6 +706,21 @@ static void s8_w30r_scale(S8Texture *s, S8Texture *d)
 			s8_perf.blit_ns += s8_now_ns() - b0;
 			s8_perf.blits++;
 			blits++;
+		} else if (p->kind == 5) {
+			uint64_t b0 = s8_now_ns();
+			S8Buffer *s = p->src;
+			S8Texture *d = p->dst;
+			NSUInteger n = p->sz.depth ? p->sz.depth : 1, image = p->dstOff ? p->dstOff : p->size * p->sz.height;
+			if (s->_mem.cpu != NULL && p->sz.height != 0 &&
+			    p->srcOff + (n - 1) * image + (p->sz.height - 1) * p->size +
+			    p->sz.width * s8_format_bpp(d->_format) <= s->_length) {
+				MTLRegion r = { p->dO, p->sz };
+				[d replaceRegion:r mipmapLevel:p->level slice:p->slice
+				    withBytes:(const uint8_t *)s->_mem.cpu + p->srcOff bytesPerRow:p->size bytesPerImage:image];
+			}
+			s8_perf.blit_ns += s8_now_ns() - b0;
+			s8_perf.blits++;
+			blits++;
 		} else if (p->kind == 4) {
 			/* a render pass of this buffer may have drawn the source:
 			 * the 10-bit layout first (the CPU reader's) */
@@ -1041,6 +1056,23 @@ S8_FORWARDING
 	p->so = so;
 	p->dO = dO;
 	p->sz = size;
+}
+
+- (void)copyFromBuffer:(id)src sourceOffset:(NSUInteger)so sourceBytesPerRow:(NSUInteger)bpr
+    sourceBytesPerImage:(NSUInteger)bpi sourceSize:(MTLSize)size toTexture:(id)dst
+    destinationSlice:(NSUInteger)ds destinationLevel:(NSUInteger)dl destinationOrigin:(MTLOrigin)dO
+{
+	struct s8_pass *p = [_cb s8_pass:[_cb s8_newPass]];
+	p->kind = 5;
+	p->src = [src retain];
+	p->dst = [dst retain];
+	p->srcOff = so;
+	p->size = bpr;
+	p->dstOff = bpi;
+	p->sz = size;
+	p->dO = dO;
+	p->slice = ds;
+	p->level = dl;
 }
 
 /* Whole texture (one level here): PXGTextureUtilities' thumbnails. */

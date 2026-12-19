@@ -130,7 +130,7 @@ static void s8_texture_from_descriptor(S8Texture *t, id device, id desc)
 	s8_texture_from_descriptor(self, device, desc);
 	unsigned bpp = s8_format_bpp(_format);
 	_rowBytes = ((uint64_t)_width * bpp + 63) & ~63ULL;
-	uint64_t size = (uint64_t)_rowBytes * _height * _depth;
+	uint64_t size = (uint64_t)_rowBytes * _height * _depth * (_arrayLength ? _arrayLength : 1);
 	if (size == 0) {
 		s8_log("MTL texture %lux%lu fmt %lu storage %lu: no memory", (unsigned long)_width,
 		    (unsigned long)_height, (unsigned long)_format, (unsigned long)_storage);
@@ -245,14 +245,32 @@ static void s8_copy_rows(uint8_t *dst, NSUInteger dstPitch, const uint8_t *src, 
 - (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
     withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bpr bytesPerImage:(NSUInteger)bpi
 {
-	(void)slice;
-	(void)bpi;
 	if (level != 0 || _cpu == NULL || bytes == NULL)
 		return;
 	unsigned bpp = s8_format_bpp(_format);
+	/* slices of an array and planes of a 3D texture follow one another */
+	NSUInteger image = _rowBytes * _height, first = r.origin.z + slice;
+	NSUInteger n = r.size.depth ? r.size.depth : 1, have = _depth * (_arrayLength ? _arrayLength : 1);
+	if (r.origin.x + r.size.width > _width || r.origin.y + r.size.height > _height || first + n > have) {
+		s8_log("MTL replaceRegion outside the texture: %lux%lu fmt %lu", (unsigned long)_width,
+		    (unsigned long)_height, (unsigned long)_format);
+		return;
+	}
+	unsigned bw, bh;
+	if (s8_astc_block(_format, &bw, &bh, NULL)) {
+		/* bpr: bytes of a row of blocks */
+		if (n == 1)
+			s8_astc_decode(_cpu + first * image + r.origin.y * _rowBytes + r.origin.x * 4, (unsigned)_rowBytes,
+			    bytes, (unsigned)(bpr ? bpr : (r.size.width + bw - 1) / bw * 16), (unsigned)r.size.width,
+			    (unsigned)r.size.height, _format);
+		return;
+	}
+	if (bpi == 0)
+		bpi = bpr * r.size.height;
 	s8_surface_sync(self);
-	s8_copy_rows(_cpu + r.origin.y * _rowBytes + r.origin.x * bpp, _rowBytes, bytes, bpr,
-	    r.size.width * bpp, r.size.height);
+	for (NSUInteger z = 0; z < n; z++)
+		s8_copy_rows(_cpu + (first + z) * image + r.origin.y * _rowBytes + r.origin.x * bpp, _rowBytes,
+		    (const uint8_t *)bytes + z * bpi, bpr, r.size.width * bpp, r.size.height);
 	s8_surface_sync(self);
 	memset(&_settle, 0, sizeof(_settle));   /* copy it again */
 }
@@ -583,7 +601,9 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out)
 	s8_xr_convert(t, NO);
 	out->width = (uint32_t)t->_width;
 	out->height = (uint32_t)t->_height;
-	out->format = (uint32_t)t->_format;
+	int srgb = 0;
+	out->format = s8_astc_block(t->_format, NULL, NULL, &srgb) ? (srgb ? 71 : 70) /* RGBA8 */ : (uint32_t)t->_format;
+	out->depth = t->_type == 7 /* MTLTextureType3D */ ? (uint32_t)t->_depth : 1;
 	out->row_bytes = (uint32_t)t->_rowBytes;
 	out->gpu = t->_gpu;
 	/*
