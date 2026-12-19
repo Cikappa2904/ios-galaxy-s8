@@ -1043,6 +1043,15 @@ S8_FORWARDING
 	p->sz = size;
 }
 
+/* Whole texture (one level here): PXGTextureUtilities' thumbnails. */
+- (void)copyFromTexture:(id)src toTexture:(id)dst
+{
+	MTLOrigin zero = { 0, 0, 0 };
+	MTLSize size = { [src width], [src height], 1 };
+	[self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:size toTexture:dst
+	    destinationSlice:0 destinationLevel:0 destinationOrigin:zero];
+}
+
 - (void)generateMipmapsForTexture:(id)t { (void)t; }
 - (void)synchronizeResource:(id)r { (void)r; }
 - (void)fillBuffer:(id)b range:(NSRange)r value:(uint8_t)v

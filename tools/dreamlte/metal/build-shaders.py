@@ -110,10 +110,12 @@ def main():
             o = os.path.join(tmp, f'{f["name"]}.{deriv}.s8sh')
             if 'key' in f:
                 consts = []
-                for kv in f['key'].split(';'):
+                # "~KEY": partial (air2nir -P), the other constants stay run-time reads
+                partial = f['key'].startswith('~')
+                for kv in f['key'].lstrip('~').split(';'):
                     if '=' in kv:
                         consts += ['-c', kv]
-                cmd = [air2nir, lib, f['function'], o, '-D', '-F'] + consts + ['-v', table]
+                cmd = [air2nir, lib, f['function'], o, '-D', '-P' if partial else '-F'] + consts + ['-v', table]
             else:
                 cmd = [air2nir, lib, f['name'], o, '-D', '-v', table]
             if deriv:

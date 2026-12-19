@@ -461,6 +461,53 @@ static struct s8_shader *s8_shader(const char *name)
  * generic, far smaller specialised), else the generic shader that reads
  * them from UBO 29.
  */
+/*
+ * Partial specialisations (air2nir -P): some constants folded as zero, the
+ * others still read from UBO 29, so one shader serves every key with those
+ * zeros. PhotosUICore's fragment_main interprets opcodes (@2 colour program,
+ * @5..@7 effect) that are mostly 0: 138 KiB generic, 3 KiB without them.
+ * Cache name: NAME@hash of "~@2=0x0;@5=0x0;...", most folded first.
+ */
+static bool s8_constant_zero(const char *constants, const char *entry, size_t len)
+{
+	const char *k = constants;
+	while (k != NULL && *k) {
+		const char *semi = strchr(k, ';');
+		size_t l = semi ? (size_t)(semi - k) : strlen(k);
+		if (l == len && strncmp(k, entry, len) == 0)
+			return true;
+		k = semi ? semi + 1 : NULL;
+	}
+	return false;
+}
+
+static struct s8_shader *s8_shader_partial(const char *name, const char *constants)
+{
+	static const char *const sets[] = {
+		"~@2=0x0;@5=0x0;@6=0x0;@7=0x0", "~@2=0x0", "~@5=0x0;@6=0x0;@7=0x0",
+	};
+	if (strcmp(name, "fragment_main") != 0)
+		return NULL;
+	for (unsigned i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+		bool all = true;
+		for (const char *k = sets[i] + 1; k != NULL && all;) {
+			const char *semi = strchr(k, ';');
+			all = s8_constant_zero(constants, k, semi ? (size_t)(semi - k) : strlen(k));
+			k = semi ? semi + 1 : NULL;
+		}
+		if (!all)
+			continue;
+		char key[64];
+		snprintf(key, sizeof(key), "%.40s@%016llx", name, (unsigned long long)s8d_key_hash(sets[i]));
+		struct s8_shader *s = s8_shader_kind(key, true);
+		if (s != NULL) {
+			s8_log("MTL shader %s: partial %s", name, sets[i]);
+			return s;
+		}
+	}
+	return NULL;
+}
+
 static struct s8_shader *s8_shader_for(const char *name, const char *constants, bool *spec)
 {
 	*spec = false;
@@ -472,6 +519,9 @@ static struct s8_shader *s8_shader_for(const char *name, const char *constants, 
 			*spec = true;
 			return s;
 		}
+		s = s8_shader_partial(name, constants);
+		if (s != NULL)
+			return s;
 	}
 	return s8_shader(name);
 }

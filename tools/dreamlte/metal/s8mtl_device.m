@@ -54,6 +54,41 @@ static int s8_vt_gpu(void)
 	return s8_vt_mode() == 1;
 }
 
+/*
+ * PhotosUICore's views (PXGView: the Photos app, the photo picker) ask for an
+ * extended-range layer when the display is P3: BGRA10_XR formats (552/554),
+ * which QuartzCore refuses because -supportsExtendedXR10Formats is NO
+ * ("CAMetalLayerInvalid: unsupported extended range format", the app dies at
+ * launch, boot demo3). Saying YES would also move CoreAnimation's offscreen
+ * surfaces from 550 to 552 (64 bits a pixel, no path here), so only the view
+ * is told the display has no extended colours: it takes BGRA8Unorm.
+ * PhotosUICore may load after the device was made: tried again per queue.
+ */
+typedef struct objc_method *Method;
+Method class_getInstanceMethod(Class c, SEL s);
+IMP method_setImplementation(Method m, IMP i);
+
+static BOOL s8_no(id self, SEL sel)
+{
+	(void)self;
+	(void)sel;
+	return NO;
+}
+
+static void s8_photos_sdr(void)
+{
+	static int done;
+	if (done)
+		return;
+	Class c = objc_getClass("PXGView");
+	Method m = c ? class_getInstanceMethod(c, @selector(hasExtendedColorDisplay)) : NULL;
+	if (m == NULL)
+		return;
+	done = 1;
+	method_setImplementation(m, (IMP)s8_no);
+	s8_log("MTL PXGView: BGRA8 layer instead of extended range [%s]", getprogname());
+}
+
 @implementation S8MaliDevice
 
 - (instancetype)initWithAcceleratorPort:(unsigned int)port
@@ -62,6 +97,7 @@ static int s8_vt_gpu(void)
 	if (self == nil)
 		return nil;
 	_s8port = port;
+	s8_photos_sdr();
 	struct s8mali_info info = { 0 };
 	int ioctl(int, unsigned long, ...);
 	if (s8_fd() >= 0)
@@ -72,6 +108,9 @@ static int s8_vt_gpu(void)
 }
 
 S8_FORWARDING
+
+- (BOOL)supportsSampleCount:(NSUInteger)count { return count == 1; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1; }
 
 - (id)name
 {
@@ -98,6 +137,7 @@ S8_FORWARDING
 
 - (id)newCommandQueue
 {
+	s8_photos_sdr();
 	return [[S8CommandQueue alloc] initWithS8Device:self];
 }
 
@@ -139,6 +179,13 @@ S8_FORWARDING
 - (id)newTextureWithDescriptor:(id)desc
 {
 	return [[S8Texture alloc] initWithDevice:self descriptor:desc];
+}
+
+/* Not shareable between processes (-isShareable NO); PXGTextureUtilities
+ * writes it as any other texture. */
+- (id)newSharedTextureWithDescriptor:(id)desc
+{
+	return [self newTextureWithDescriptor:desc];
 }
 
 - (id)newTextureWithDescriptor:(id)desc iosurface:(void *)surface plane:(NSUInteger)plane

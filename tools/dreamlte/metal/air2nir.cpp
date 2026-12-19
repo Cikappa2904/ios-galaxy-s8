@@ -45,6 +45,7 @@
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Metadata.h>
@@ -360,6 +361,7 @@ static void localise_globals(Module &m, Function &entry)
  * program as the generic shader running with that key, folded.
  */
 static bool fold_mode;
+static bool fold_partial;        /* -P: constants without a -c stay run-time reads */
 static std::map<std::string, uint64_t> fold_values;
 
 static Constant *fold_value(Type *t, uint64_t bits)
@@ -419,6 +421,8 @@ static void fold_dynamic(Module &m)
 		unsigned index = (unsigned)cast<ConstantInt>(ci->getArgOperand(0))->getZExtValue();
 		auto it = names.find(index);
 		bool defined = it != names.end() && fold_values.count(it->second) != 0;
+		if (!defined && fold_partial)
+			continue;
 		uint64_t bits = defined ? fold_values[it->second] : 0;
 		Constant *c = ci->getCalledFunction()->getName() == "s8.fcdef" ?
 		    ConstantInt::getBool(m.getContext(), defined) : fold_value(ci->getType(), bits);
@@ -432,7 +436,8 @@ static void fold_dynamic(Module &m)
 		if (!known)
 			fprintf(stderr, "air2nir: note: constant %s is not the function's\n", name.c_str());
 	}
-	dynamic_constants.clear();      /* nothing left to read at run time */
+	if (!fold_partial)
+		dynamic_constants.clear();      /* nothing left to read at run time */
 }
 
 /*
@@ -505,9 +510,107 @@ static void lower_expr_locations(Module &m, Function &entry)
 	}
 }
 
+/* Arrays of textures passed by value (array<texture2d<...>, N>: a byval
+ * pointer to the N handles), which the shader copies into a local struct
+ * and indexes at run time (PhotosUICore's fragment_main). Every handle
+ * loaded from the copy becomes its binding index, location + element. */
+static void lower_texture_arrays(Module &m, Function &entry)
+{
+	LLVMContext &ctx = m.getContext();
+	const DataLayout &dl = m.getDataLayout();
+	std::map<unsigned, unsigned> locs;      /* argument -> first location */
+	for (const char *stage : { "air.vertex", "air.fragment", "air.kernel" }) {
+		NamedMDNode *nm = m.getNamedMetadata(stage);
+		if (!nm)
+			continue;
+		for (MDNode *f : nm->operands()) {
+			auto *args = f->getNumOperands() > 2 ? dyn_cast_or_null<MDNode>(f->getOperand(2).get()) : nullptr;
+			if (!args || mdconst::dyn_extract_or_null<Function>(f->getOperand(0)) != &entry)
+				continue;
+			for (const MDOperand &o : args->operands()) {
+				auto *a = dyn_cast<MDNode>(o.get());
+				if (!a || a->getNumOperands() < 2)
+					continue;
+				auto *argno = mdconst::dyn_extract_or_null<ConstantInt>(a->getOperand(0));
+				bool texture = false;
+				for (unsigned i = 1; i < a->getNumOperands(); i++) {
+					auto *str = dyn_cast_or_null<MDString>(a->getOperand(i).get());
+					if (!str)
+						continue;
+					texture |= str->getString() == "air.texture";
+					if (argno && texture && str->getString() == "air.location_index" &&
+					    i + 1 < a->getNumOperands())
+						if (auto *l = mdconst::dyn_extract_or_null<ConstantInt>(a->getOperand(i + 1)))
+							locs[argno->getZExtValue()] = l->getZExtValue();
+				}
+			}
+		}
+	}
+	struct Copy { Value *base; uint64_t at, size; unsigned loc; };
+	std::vector<Copy> copies;
+	std::vector<Instruction *> dead;
+	for (Argument &arg : entry.args())
+		if (arg.hasByValAttr() && locs.count(arg.getArgNo()))
+			copies.push_back({ &arg, 0, dl.getTypeAllocSize(arg.getParamByValType()), locs[arg.getArgNo()] });
+	if (copies.empty())
+		return;
+	size_t nargs = copies.size();
+	for (Instruction &i : instructions(entry)) {
+		auto *mc = dyn_cast<MemCpyInst>(&i);
+		if (!mc)
+			continue;
+		APInt so(64, 0), d(64, 0);
+		Value *src = mc->getSource()->stripAndAccumulateConstantOffsets(dl, so, true);
+		Value *dst = mc->getDest()->stripAndAccumulateConstantOffsets(dl, d, true);
+		auto *len = dyn_cast<ConstantInt>(mc->getLength());
+		for (size_t k = 0; k < nargs; k++) {
+			if (copies[k].base != src)
+				continue;
+			if (!len || !isa<AllocaInst>(dst) || so != 0 || len->getZExtValue() > copies[k].size)
+				fail("unsupported copy of a texture array");
+			copies.push_back({ dst, d.getZExtValue(), len->getZExtValue(), copies[k].loc });
+			dead.push_back(mc);
+			break;
+		}
+	}
+	Type *i32 = Type::getInt32Ty(ctx), *i64 = Type::getInt64Ty(ctx);
+	for (Instruction &i : instructions(entry)) {
+		auto *ld = dyn_cast<LoadInst>(&i);
+		if (!ld || !ld->getType()->isPointerTy())
+			continue;
+		APInt c(64, 0);
+		MapVector<Value *, APInt> var;
+		Value *p = ld->getPointerOperand();
+		while (auto *g = dyn_cast<GEPOperator>(p)) {
+			if (!g->collectOffset(dl, 64, var, c))
+				fail("unsupported index into a texture array");
+			p = g->getPointerOperand();
+		}
+		for (auto &cp : copies) {
+			if (cp.base != p || c.getZExtValue() < cp.at || c.getZExtValue() >= cp.at + cp.size)
+				continue;
+			IRBuilder<> b(ld);
+			Value *idx = b.getInt32(cp.loc + (unsigned)(c.getZExtValue() - cp.at) / 8);
+			for (auto &[v, scale] : var) {
+				if (scale.urem(8) != 0)
+					fail("unaligned index into a texture array");
+				Value *n = b.CreateMul(b.CreateSExtOrTrunc(v, i64), b.getInt64(scale.udiv(8).getZExtValue()));
+				idx = b.CreateAdd(idx, b.CreateTrunc(n, i32));
+			}
+			FunctionCallee fc = m.getOrInsertFunction("s8.texidx", ld->getType(), i32);
+			ld->replaceAllUsesWith(b.CreateCall(fc, { idx }));
+			dead.push_back(ld);
+			break;
+		}
+	}
+	for (Instruction *i : dead)
+		i->eraseFromParent();
+}
+
 static void specialise(Module &m, Function &entry, const std::vector<ConstantValue> &values, bool dynamic)
 {
 	lower_expr_locations(m, entry);
+	lower_texture_arrays(m, entry);
 	if (dynamic) {
 		make_dynamic(m, entry);
 		for (Function &f : m) {
@@ -1262,7 +1365,7 @@ void Translator::emit_air(CallInst &ci, StringRef name)
 	static const std::map<std::string, binop> binops = {
 		{ "fmin", nir_fmin }, { "fmax", nir_fmax }, { "pow", nir_fpow }, { "powr", s8_powr },
 		{ "dot", s8_dot }, { "step", s8_step }, { "min", nir_fmin }, { "max", nir_fmax },
-		{ "atan2", nir_atan2 },
+		{ "atan2", nir_atan2 }, { "fmod", nir_frem },
 	};
 	static const std::map<std::string, triop> triops = {
 		{ "mix", s8_fmix }, { "clamp", s8_fclamp }, { "fma", s8_fma }, { "smoothstep", s8_smoothstep },
@@ -1440,6 +1543,9 @@ void Translator::emit_air(CallInst &ci, StringRef name)
 	} else if (bs == "discard_fragment") {
 		nir_terminate(&b);
 		return;
+	} else if (bs == "get_num_mip_levels_texture_2d") {
+		/* one level, as lower_txs answers (the driver binds level 0 only) */
+		r = nir_imm_intN_t(&b, 1, bits(ci.getType()));
 	} else if (bs == "get_width_texture_2d" || bs == "get_height_texture_2d") {
 		nir_def *tidx = nir_u2u32(&b, arg(0));
 		bool tc = nir_src_is_const(nir_src_for_ssa(tidx));
@@ -2250,7 +2356,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "usage: air2nir METALLIB FUNCTION OUT [-v name,name,...] [-c name=bits ...] "
 		    "[-d] [-D]\n"
 		    "  -v: varying table, entries name or name=slot; -D: function constants at run time;\n"
-		    "  -D -F: the -c values folded into the -D program (specialisations)\n");
+		    "  -D -F: the -c values folded into the -D program (specialisations);\n"
+		    "  -D -P: as -F, but constants without a -c are still read at run time\n");
 		return 2;
 	}
 	std::string lib = argv[1], fname = argv[2], out = argv[3];
@@ -2279,6 +2386,8 @@ int main(int argc, char **argv)
 			dump = true;
 		} else if (a == "-D") {
 			dynamic = true;
+		} else if (a == "-P") {
+			fold_mode = fold_partial = true;
 		} else if (a == "-F") {
 			fold_mode = true;
 		} else if (a == "-g" && i + 1 < argc) {

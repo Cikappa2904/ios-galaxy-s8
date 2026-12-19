@@ -1,0 +1,39 @@
+pan/bi: lower b2b8/b2b16/b2b32 to signed conversions
+
+PhotosUICore's fragment_main has phis of booleans of different sizes
+("Unhandled ALU op b2b16").
+
+--- a/src/panfrost/compiler/bifrost_compile.c
++++ b/src/panfrost/compiler/bifrost_compile.c
+@@ -5444,6 +5444,22 @@
+    return true;
+ }
+ 
++/* nir_lower_bool_to_bitsize gives a phi (or a select) whose booleans have
++ * different sizes a b2b8/16/32, which instruction selection lacks. Booleans
++ * are 0/~0 by then: the signed integer conversion. */
++static bool
++bi_s8_lower_b2b(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
++{
++   if (alu->op != nir_op_b2b8 && alu->op != nir_op_b2b16 &&
++       alu->op != nir_op_b2b32)
++      return false;
++
++   b->cursor = nir_before_instr(&alu->instr);
++   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
++   nir_def_replace(&alu->def, nir_i2iN(b, x, alu->def.bit_size));
++   return true;
++}
++
+ static void
+ bi_optimize_nir(nir_shader *nir, unsigned gpu_id, bool is_blend)
+ {
+@@ -5517,6 +5533,8 @@
+    NIR_PASS(progress, nir, nir_lower_alu_to_scalar, bi_scalarize_filter, NULL);
+    NIR_PASS(progress, nir, nir_opt_vectorize, bi_vectorize_filter, &gpu_id);
+    NIR_PASS(progress, nir, nir_lower_bool_to_bitsize);
++   NIR_PASS(progress, nir, nir_shader_alu_pass, bi_s8_lower_b2b,
++            nir_metadata_control_flow, NULL);
+ 
+    /* Prepass to simplify instruction selection */
+    bool late_algebraic_progress = true;
