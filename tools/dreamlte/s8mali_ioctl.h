@@ -37,6 +37,7 @@ struct s8mali_info {
 
 #define S8MALI_READY            1       /* powered, AS0 on */
 #define S8MALI_READY_BUSY       2       /* S8MALI_MAP_BUSY/DONE and 40 surface windows */
+#define S8MALI_READY_PAIR       4       /* S8MALI_SUBMIT2 */
 
 struct s8mali_alloc {
 	uint64_t size;                  /* in: bytes (rounded to 64 KiB) */
@@ -58,6 +59,12 @@ struct s8mali_submit {
 	uint32_t as_fault;              /* out: AS0_FAULTSTATUS */
 	uint64_t as_fault_addr;         /* out: AS0_FAULTADDRESS */
 	uint64_t elapsed_us;            /* out */
+};
+
+/* Two job chains at once, on different slots: the fragment job of a pass
+ * (slot 0) and the vertex/tiler chain of the next one (slot 1). */
+struct s8mali_submit2 {
+	struct s8mali_submit job[2];
 };
 
 struct s8mali_map_surface {
@@ -82,5 +89,6 @@ struct s8mali_log {
 #define S8MALI_SUBMIT   _IOWR('M', 4, struct s8mali_submit)
 #define S8MALI_LOG      _IOW('M', 5, struct s8mali_log)
 #define S8MALI_MAP_SURFACE _IOWR('M', 6, struct s8mali_map_surface)
+#define S8MALI_SUBMIT2  _IOWR('M', 7, struct s8mali_submit2)
 
 #endif

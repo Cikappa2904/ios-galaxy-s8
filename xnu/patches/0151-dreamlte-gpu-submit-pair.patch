@@ -1,0 +1,181 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index bcbf12c..2721b76 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1260,6 +1260,7 @@ struct s8mali_info {
+ 
+ #define S8MALI_READY            1       /* powered, AS0 on */
+ #define S8MALI_READY_BUSY       2       /* S8MALI_MAP_BUSY/DONE and 40 surface windows */
++#define S8MALI_READY_PAIR       4       /* S8MALI_SUBMIT2 */
+ 
+ struct s8mali_alloc {
+ 	uint64_t size;                  /* in: bytes (rounded to 64 KiB) */
+@@ -1283,6 +1284,12 @@ struct s8mali_submit {
+ 	uint64_t elapsed_us;            /* out */
+ };
+ 
++/* Two job chains at once, on different slots: the fragment job of a pass
++ * (slot 0) and the vertex/tiler chain of the next one (slot 1). */
++struct s8mali_submit2 {
++	struct s8mali_submit job[2];
++};
++
+ struct s8mali_map_surface {
+ 	uint32_t id;                    /* in: IOSurface id */
+ 	uint32_t flags;                 /* in: S8MALI_MAP_* */
+@@ -1305,6 +1312,7 @@ struct s8mali_log {
+ #define S8MALI_SUBMIT   _IOWR('M', 4, struct s8mali_submit)
+ #define S8MALI_LOG      _IOW('M', 5, struct s8mali_log)
+ #define S8MALI_MAP_SURFACE _IOWR('M', 6, struct s8mali_map_surface)
++#define S8MALI_SUBMIT2  _IOWR('M', 7, struct s8mali_submit2)
+ 
+ #endif
+ 
+@@ -1857,57 +1865,80 @@ s8gpu_user_alloc(int client, struct s8mali_alloc *a)
+ 	return 0;
+ }
+ 
++/* Runs N job chains (1 or 2), each on its own slot, and waits for all. */
+ static int
+-s8gpu_user_submit(struct s8mali_submit *s)
++s8gpu_user_submit(struct s8mali_submit *job, unsigned n)
+ {
+-	if (s->slot > 2) {
++	if (n == 0 || n > 2 || job[0].slot > 2 || (n == 2 && (job[1].slot > 2 || job[1].slot == job[0].slot))) {
+ 		return EINVAL;
+ 	}
+-	unsigned ms = s->timeout_ms == 0 ? 1000 : (s->timeout_ms > 5000 ? 5000 : s->timeout_ms);
+-	uint32_t js = S8GPU_JS0 + 0x80 * s->slot;
+-	uint32_t done = 1u << s->slot, fail = 1u << (16 + s->slot);
+-	uint64_t t0 = mach_absolute_time();
+-	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, done | fail);
+-	s8gpu_wr(js + 0x40, (uint32_t)s->jc);           /* JS_HEAD_NEXT */
+-	s8gpu_wr(js + 0x44, (uint32_t)(s->jc >> 32));
+-	s8gpu_wr(js + 0x50, s8gpu_shaders);             /* JS_AFFINITY_NEXT */
+-	s8gpu_wr(js + 0x54, 0);
+-	s8gpu_wr(js + 0x58, (8u << 16) | (3u << 12) | (3u << 8));
+-	s8gpu_wr(js + 0x60, 1);                         /* JS_COMMAND_START */
+-	uint32_t irq = 0;
+-	/* Busy-wait the first 2 ms (frame-sized jobs), then sleep-poll. */
+-	for (unsigned i = 0; i < 200; i++) {
+-		irq = s8gpu_rd(S8GPU_JOB_IRQ_RAWSTAT);
+-		if (irq & (done | fail)) {
++	uint32_t wait = 0, all = 0, irq = 0, bits[2] = { 0, 0 };
++	uint64_t t0 = mach_absolute_time(), end[2] = { 0, 0 };
++	unsigned ms = 0;
++	for (unsigned k = 0; k < n; k++) {
++		unsigned t = job[k].timeout_ms == 0 ? 1000 : (job[k].timeout_ms > 5000 ? 5000 : job[k].timeout_ms);
++		ms = t > ms ? t : ms;
++		bits[k] = 0x10001u << job[k].slot;      /* done, failed */
++		all |= bits[k];
++		wait |= 1u << k;
++	}
++	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, all);
++	for (unsigned k = 0; k < n; k++) {
++		uint32_t js = S8GPU_JS0 + 0x80 * job[k].slot;
++		s8gpu_wr(js + 0x40, (uint32_t)job[k].jc);       /* JS_HEAD_NEXT */
++		s8gpu_wr(js + 0x44, (uint32_t)(job[k].jc >> 32));
++		s8gpu_wr(js + 0x50, s8gpu_shaders);             /* JS_AFFINITY_NEXT */
++		s8gpu_wr(js + 0x54, 0);
++		s8gpu_wr(js + 0x58, (8u << 16) | (3u << 12) | (3u << 8));
++		s8gpu_wr(js + 0x60, 1);                         /* JS_COMMAND_START */
++	}
++	/* Poll closely for 12 ms: the sleep that followed after 2 ms added up to
++	 * a millisecond to every longer job. Then sleep-poll. */
++	for (unsigned i = 0; i < 1200 + ms; i++) {
++		uint32_t now = s8gpu_rd(S8GPU_JOB_IRQ_RAWSTAT);
++		irq |= now & all;
++		for (unsigned k = 0; k < n; k++) {
++			if ((wait & (1u << k)) && (irq & bits[k])) {
++				wait &= ~(1u << k);
++				end[k] = mach_absolute_time();
++			}
++		}
++		if (wait == 0) {
+ 			break;
+ 		}
+-		IODelay(10);
+-	}
+-	for (unsigned i = 0; !(irq & (done | fail)) && i < ms; i++) {
+-		IOSleep(1);
+-		irq = s8gpu_rd(S8GPU_JOB_IRQ_RAWSTAT);
++		if (i < 1200) {
++			IODelay(10);
++		} else {
++			IOSleep(1);
++		}
+ 	}
+-	uint64_t ns;
+-	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+-	s->elapsed_us = ns / 1000;
+-	s->irq_rawstat = irq;
+-	s->js_status = s8gpu_rd(js + 0x24);
+-	s->as_fault = s8gpu_rd(S8GPU_AS0 + 0x1c);
+-	s->as_fault_addr = s8gpu_rd(S8GPU_AS0 + 0x20) | (uint64_t)s8gpu_rd(S8GPU_AS0 + 0x24) << 32;
+-	if (!(irq & (done | fail))) {
+-		s8gpu_wr(js + 0x60, 3);                 /* JS_COMMAND_HARD_STOP */
+-		s8gpu_wait(S8GPU_JOB_IRQ_RAWSTAT, done | fail, done | fail, 100000);
+-		s->result = 2;
+-	} else {
+-		s->result = (irq & fail) ? 1 : 0;
++	uint32_t fault = s8gpu_rd(S8GPU_AS0 + 0x1c);
++	uint64_t addr = s8gpu_rd(S8GPU_AS0 + 0x20) | (uint64_t)s8gpu_rd(S8GPU_AS0 + 0x24) << 32;
++	for (unsigned k = 0; k < n; k++) {
++		struct s8mali_submit *s = &job[k];
++		uint32_t js = S8GPU_JS0 + 0x80 * s->slot;
++		uint64_t ns;
++		absolutetime_to_nanoseconds((end[k] ? end[k] : mach_absolute_time()) - t0, &ns);
++		s->elapsed_us = ns / 1000;
++		s->irq_rawstat = irq & bits[k];
++		s->js_status = s8gpu_rd(js + 0x24);
++		s->as_fault = fault;
++		s->as_fault_addr = addr;
++		if (wait & (1u << k)) {
++			s8gpu_wr(js + 0x60, 3);                 /* JS_COMMAND_HARD_STOP */
++			s8gpu_wait(S8GPU_JOB_IRQ_RAWSTAT, bits[k], bits[k], 100000);
++			s->result = 2;
++		} else {
++			s->result = (irq & bits[k] & 0xffff0000u) ? 1 : 0;
++		}
++		s8gpu_user_jobs++;
++		if (s->result != 0 && s8gpu_user_faults++ < 16) {
++			IOLog("S8 MALI: slot %u job 0x%llx result %u js 0x%x irq 0x%x as fault 0x%x at 0x%llx\n",
++			    s->slot, s->jc, s->result, s->js_status, irq, fault, addr);
++		}
+ 	}
+-	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, done | fail);
++	s8gpu_wr(S8GPU_JOB_IRQ_CLEAR, all);
+ 	s8gpu_wr(0x2004, 0xffffffffu);                  /* MMU_IRQ_CLEAR */
+-	s8gpu_user_jobs++;
+-	if (s->result != 0 && s8gpu_user_faults++ < 16) {
+-		IOLog("S8 MALI: slot %u job 0x%llx result %u js 0x%x irq 0x%x as fault 0x%x at 0x%llx\n",
+-		    s->slot, s->jc, s->result, s->js_status, irq, s->as_fault, s->as_fault_addr);
+-	}
+ 	return 0;
+ }
+ 
+@@ -1976,7 +2007,7 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
+ 		i->gpu_id = s8gpu_rd(0x000);
+ 		i->shader_present = s8gpu_shaders;
+ 		i->tiler_features = s8gpu_rd(0x00c);
+-		i->ready = s8gpu_ready ? S8MALI_READY | S8MALI_READY_BUSY : 0;
++		i->ready = s8gpu_ready ? S8MALI_READY | S8MALI_READY_BUSY | S8MALI_READY_PAIR : 0;
+ 		i->heap_base = S8GPU_HEAP_PA;
+ 		i->heap_size = S8GPU_HEAP_SIZE;
+ 		i->heap_free = s8gpu_heap_free_bytes();
+@@ -1999,11 +2030,14 @@ s8gpu_user_ioctl(int client, unsigned long cmd, void *data)
+ 	}
+ 	case S8MALI_SUBMIT:
+ 		if (s8gpu_ready) {
+-			err = s8gpu_user_submit((struct s8mali_submit *)data);
++			err = s8gpu_user_submit((struct s8mali_submit *)data, 1);
+ 		} else {
+ 			((struct s8mali_submit *)data)->result = 3;
+ 		}
+ 		break;
++	case S8MALI_SUBMIT2:
++		err = s8gpu_ready ? s8gpu_user_submit(((struct s8mali_submit2 *)data)->job, 2) : ENODEV;
++		break;
+ 	default:
+ 		err = ENOTTY;
+ 	}

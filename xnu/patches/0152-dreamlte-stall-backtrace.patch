@@ -1,0 +1,111 @@
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index c0939cb..a6829e1 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -8,6 +8,8 @@
+ #include <kern/clock.h>
+ #include <kern/task.h>
+ #include <kern/recount.h>
++#include <kern/backtrace.h>
++#include <vm/vm_shared_region.h>
+ #include <kern/host.h>
+ #include <mach/host_info.h>
+ #include <mach/processor_info.h>
+@@ -109,6 +111,89 @@ s8_top_tasks(void)
+ 	printf("%s\n", line);
+ }
+ 
++/*
++ * Where an app that never shows its window waits: the Phone app stopped
++ * 0.15 s after its launch (boot fluid2), without a crash. The main thread's
++ * user stack, if it is blocked, at the first three ticks after these apps
++ * appear. Addresses include the shared cache slide, as in the CRASH lines.
++ */
++static void
++s8_stall_bt(void)
++{
++	static const char *const apps[] = { "MobilePhone", "MobileSlideShow", "MobileSMS", "Camera" };
++	static struct { int pid; unsigned n; } seen[4];
++
++	for (unsigned a = 0; a < 4; a++) {
++		task_t task, found = TASK_NULL;
++		int pid = 0;
++		/* names first (proc_name takes the process list lock), then the task */
++		for (unsigned i = 0; i < s8_nprev && pid == 0; i++) {
++			char name[33] = "";
++			if (s8_prev[i].pid > 0) {
++				proc_name(s8_prev[i].pid, name, sizeof(name));
++				if (strncmp(name, apps[a], sizeof(name)) == 0) {
++					pid = s8_prev[i].pid;
++				}
++			}
++		}
++		if (pid == 0) {
++			continue;
++		}
++		lck_mtx_lock(&tasks_threads_lock);
++		queue_iterate(&tasks, task, task_t, tasks) {
++			if (task_pid(task) == pid) {
++				task_reference(task);
++				found = task;
++				break;
++			}
++		}
++		lck_mtx_unlock(&tasks_threads_lock);
++		if (found == TASK_NULL) {
++			continue;
++		}
++		if (seen[a].pid != pid) {
++			seen[a].pid = pid;
++			seen[a].n = 0;
++		}
++		thread_t thread = THREAD_NULL;
++		if (seen[a].n++ < 3) {
++			task_lock(found);
++			if (found->active && !queue_empty(&found->threads)) {
++				thread = (thread_t)queue_first(&found->threads);        /* the oldest: main */
++				thread_reference(thread);
++			}
++			task_unlock(found);
++		}
++		if (thread != THREAD_NULL) {
++			uintptr_t bt[24];
++			uint64_t slide = 0;
++			vm_shared_region_t sr = vm_shared_region_get(found);
++			if (sr != NULL) {
++				slide = sr->sr_slide;
++				vm_shared_region_deallocate(sr);
++			}
++			bool blocked = (thread->state & TH_WAIT) != 0;
++			printf("S8STALL %s[%d] %u main %s slide 0x%llx mh 0x%llx\n", apps[a], pid, seen[a].n,
++			    blocked ? "waits" : "runs", slide, (uint64_t)found->mach_header_vm_address);
++			if (blocked) {
++				struct backtrace_control ctl = BTCTL_INIT;
++				ctl.btc_user_thread = thread;
++				unsigned n = backtrace_user(bt, 24, &ctl, NULL);
++				for (unsigned i = 0; i < n; i += 6) {
++					char line[200];
++					int len = snprintf(line, sizeof(line), "S8STALL %s bt%u", apps[a], i);
++					for (unsigned k = i; k < n && k < i + 6; k++) {
++						len += snprintf(line + len, sizeof(line) - (size_t)len, " 0x%llx", (uint64_t)bt[k]);
++					}
++					printf("%s\n", line);
++				}
++			}
++			thread_deallocate(thread);
++		}
++		task_deallocate(found);
++	}
++}
++
+ /*
+  * Boot-arg s8autotwrp=N: N seconds after start, write the log out and reboot
+  * into recovery (TWRP), the way Samsung's sec_reboot.c asks S-Boot for it
+@@ -172,6 +257,7 @@ s8_load_thread(__unused void *arg, __unused wait_result_t wr)
+ 		}
+ 		printf("%s\n", line);
+ 		s8_top_tasks();
++		s8_stall_bt();
+ 		s8_vm_stats();
+ 	}
+ }

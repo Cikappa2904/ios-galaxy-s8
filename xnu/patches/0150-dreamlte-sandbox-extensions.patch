@@ -1,0 +1,49 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 4fd8729..3ad4f13 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -298,13 +298,13 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). SWEET runs without a sandbox: operations succeed
+  * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * data (container paths) fail with ENOENT. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t sweet_sandbox_seen;
+ 
+ static int
+-sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
++sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ {
+ 	if (call >= 0 && call < 64 && !(sweet_sandbox_seen & (1ULL << call))) {
+ 		sweet_sandbox_seen |= 1ULL << call;
+@@ -312,10 +312,26 @@ sweet_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		proc_name(proc_pid(p), name, sizeof(name));
+ 		printf(PORT_NAME " Sandbox: %s op %d\n", name, call);
+ 	}
++	/*
++	 * Sandbox extensions. tccd issues one with every grant and turns a
++	 * failure into "denied": Photos stayed black, assetsd aborted, and
++	 * contacts were refused 1885 times in one boot (fluid2). Nothing is
++	 * confined here, so any token will do. Layouts from libsystem_sandbox
++	 * 20H392: issue = { class, type, name, flags, char token[2048] *, .. },
++	 * consume = { token, length, int64_t *handle }.
++	 */
++	if (call == 5 || call == 6) {
++		static const char token[] = "s8-extension";
++		user_addr_t a[5] = { 0 };
++		int64_t handle = 1;
++		int err = copyin(arg, a, call == 5 ? sizeof(a) : 3 * sizeof(a[0]));
++		if (err == 0) {
++			err = call == 5 ? copyout(token, a[4], sizeof(token)) : copyout(&handle, a[2], sizeof(handle));
++		}
++		return err;
++	}
+ 	switch (call) {
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
