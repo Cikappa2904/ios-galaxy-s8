@@ -14,11 +14,13 @@ set -euo pipefail
 kernel=$1 stock=$2 out=$3 mode=${4:-fast}
 here=$(dirname "$(realpath "$0")")
 
-# rootrw and launchd_unsecure_cache are in neither this kernel nor iOS 16's
-# launchd; the 34 characters leave room for the loader's s8rtc=.
+# launchd_unsecure_cache=1 is read by /usr/libexec/launchd_cache_loader, not by
+# launchd: without it our patched launchd.plist is refused and the boot stops
+# there, before the first log flush (BOOT demo1, 2026-12-19). Nothing reads
+# rootrw any more; its room goes to the loader's s8rtc=.
 common=(debug=0xc serial=3 keepsyms=1 -enable_kprintf_spam -noprogress
 	rd=ufsroot0 ufsroot=USERDATA ufsrw=1
-	unentitled_ios_sim_launch=1 ignition_level=1
+	unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1
 	wdt=-1 wdt_test=no_user_checkin
 	a5touchprobe=0 a5fb_keep_on=1 a5fb_noconsole=1 sweetfb_native=1)
 noexec=bluetoothd,fairplayd.H2,nanotimekitcompaniond,locationd,WirelessRadioManagerd,CommCenterMobileHelper,AegirPoster,KonaSynthesizer,MacinTalkAUSP,SiriTTSSynthesizerAU
