@@ -1,0 +1,140 @@
+diff --git a/bsd/dev/a5xelte_keys.c b/bsd/dev/a5xelte_keys.c
+index dcbd143..ee6b291 100644
+--- a/bsd/dev/a5xelte_keys.c
++++ b/bsd/dev/a5xelte_keys.c
+@@ -17,6 +17,9 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void sweet_hid_key(int key, int down);
++#if defined(DREAMLTE)
++extern void s8_reboot_to_recovery(const char *why);     /* osfmk/kern/s8_load.c */
++#endif
+ 
+ #if defined(DREAMLTE)
+ #define A5_ALIVE_PA 0x164b0000u            /* Exynos 8895 pinctrl ALIVE */
+@@ -72,6 +75,9 @@ a5_keys_thread(void *arg, wait_result_t result)
+ 	keys_t stable = KEYS_SAMPLE();
+ 	keys_t previous = stable;
+ 	unsigned repeated = 0;
++#if defined(DREAMLTE)
++	unsigned held = 0;
++#endif
+ 	(void)arg;
+ 	(void)result;
+ 	for (;;) {
+@@ -96,6 +102,16 @@ a5_keys_thread(void *arg, wait_result_t result)
+ 			}
+ 			stable = sample;
+ 		}
++#if defined(DREAMLTE)
++		/* Both volume keys, and only those, for 4 s: back to TWRP, logs saved. */
++		const keys_t all = (1u << 3) | (1u << 4) | (1u << 6) | (1u << 12);
++		const keys_t others = (1u << 6) | (1u << 12);
++		if ((stable & all) != others) {
++			held = 0;
++		} else if (++held == 400) {
++			s8_reboot_to_recovery("volume keys");
++		}
++#endif
+ 		a5_keys_wait();
+ 	}
+ }
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index cac1470..8812ca4 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -37,6 +37,7 @@
+ #include <vm/vm_kern.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/arm64/board_config.h>
+ #include <libkern/libkern.h>
+ #include <machine/atomic.h>
+ 
+@@ -801,6 +802,11 @@ struct sweet_log_header {
+ 	uint64_t total, seq;
+ };
+ 
++#if defined(DREAMLTE)
++#define S8CMD_OFFSET            4064u
++extern void s8_autotwrp_once(uint32_t secs);    /* osfmk/kern/s8_load.c */
++#endif
++
+ static void
+ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -810,6 +816,24 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 
+ 	printf("SWEET LOG: console log to the last %u KiB of the partition (block 0x%llx)\n",
+ 	    SWEET_LOG_BLOCKS * UFS_BLOCK >> 10, base);
++#if defined(DREAMLTE)
++	/*
++	 * A request for this boot only, written from TWRP into the spare end of
++	 * the log's header block (HANDOFF/scripts/ciclo-auto.sh): "S8CMD1\0\0",
++	 * u32 seconds, u32 ~seconds. Go back to TWRP after that long. The first
++	 * flush below clears the block, so the next boot stays in iOS.
++	 */
++	struct { char magic[8]; uint32_t secs, check; } cmd = { };
++	lck_mtx_lock(&sweet_ufs_lock);
++	if (ufs_read_blocks(base, 1) == 0) {
++		memcpy(&cmd, (char *)bounce + S8CMD_OFFSET, sizeof(cmd));
++	}
++	lck_mtx_unlock(&sweet_ufs_lock);
++	if (memcmp(cmd.magic, "S8CMD1\0", sizeof(cmd.magic)) == 0 && cmd.check == ~cmd.secs &&
++	    cmd.secs >= 120 && cmd.secs <= 4 * 3600) {
++		s8_autotwrp_once(cmd.secs);
++	}
++#endif
+ 	for (;;) {
+ 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
+ 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index 743bf5b..92262ba 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -184,7 +184,9 @@ s8_stall_bt(void)
+ 		}
+ 		thread_t threads[S8_STALL_THREADS];
+ 		unsigned nthreads = 0;
+-		if (seen[a].n < 3) {
++		/* iOS starts these apps in advance and parks them in dyld, with one
++		 * thread: only an app that was really opened counts (boot demo2). */
++		if (seen[a].n < 3 && found->thread_count > 2) {
+ 			unsigned want = ++seen[a].n == 2 ? S8_STALL_THREADS : 1;
+ 			thread_t thread;
+ 			task_lock(found);
+@@ -228,11 +230,22 @@ extern void sweet_log_kick(void);
+ extern int sync_internal(void);          /* bsd/vfs/vfs_syscalls.c: waits at most 5 s */
+ static uint32_t s8_autotwrp;
+ 
+-static void
+-s8_reboot_to_recovery(void)
++void s8_reboot_to_recovery(const char *why);
++void s8_autotwrp_once(uint32_t secs);
++
++/* The same for one boot, asked from TWRP (bsd/dev/sweet_ufs.c). */
++void
++s8_autotwrp_once(uint32_t secs)
++{
++	s8_autotwrp = secs;
++	printf("S8: back to recovery %u s after start, this boot only\n", secs);
++}
++
++void
++s8_reboot_to_recovery(const char *why)
+ {
+ 	vm_offset_t pmu = ml_io_map(0x16480000UL, 0x1000);
+-	printf("S8: rebooting into recovery (s8autotwrp)\n");
++	printf("S8: rebooting into recovery (%s)\n", why);
+ 	sync_internal();                        /* USERDATA: what iOS changed since its last sync */
+ 	sweet_log_kick();
+ 	IOSleep(3000);
+@@ -257,7 +270,7 @@ s8_load_thread(__unused void *arg, __unused wait_result_t wr)
+ 		IOSleep(10000);
+ 		elapsed += 10;
+ 		if (s8_autotwrp && elapsed >= s8_autotwrp) {
+-			s8_reboot_to_recovery();
++			s8_reboot_to_recovery("timer");
+ 		}
+ 		char line[200];
+ 		int n = snprintf(line, sizeof(line), "S8LOAD:");
