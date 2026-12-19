@@ -1,0 +1,68 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 3ad4f13..9e1a683 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -30,9 +30,11 @@
+ #endif
+ 
+ #include <kern/debug.h>
++#include <kern/kalloc.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+ #include <mach/kern_return.h>
++#include <string.h>
+ #include <sys/codesign.h>
+ #include <sys/mount.h>
+ #include <sys/priv.h>
+@@ -330,8 +332,50 @@ sweet_sandbox_syscall(struct proc *p, int call, user_addr_t arg)
+ 		}
+ 		return err;
+ 	}
++	/*
++	 * Container path of a process (sandbox_container_path_for_pid and
++	 * ..._for_audit_token), args { pid, pidversion, char *buf, size,
++	 * is_audit_token }; success = 0 and a NUL-terminated path in buf,
++	 * ENOENT = "not containerized". PlugInKit's checkEnvironment raises
++	 * "plugin has invalid sandbox or container" when this fails and only
++	 * wants a non-empty path: PhotosFileProvider aborted on every start
++	 * (demo6, demo7). Real containers live in containermanagerd's database;
++	 * extensions already run with HOME=/var/mobile, so report that. Only
++	 * for .appex executables: everything else keeps ENOENT.
++	 */
++	if (call == 4) {
++		static const char home[] = "/private/var/mobile";
++		user_addr_t a[5] = { 0 };
++		int len = MAXPATHLEN, err;
++		proc_t t;
++		vnode_t vp;
++
++		err = copyin(arg, a, sizeof(a));
++		if (err) {
++			return err;
++		}
++		t = proc_find(a[0] ? (int)a[0] : proc_pid(p));
++		if (t == PROC_NULL) {
++			return ENOENT;
++		}
++		vp = proc_getexecutablevnode(t);        /* iocount held */
++		proc_rele(t);
++		if (vp == NULLVP) {
++			return ENOENT;
++		}
++		char *path = kalloc_data(MAXPATHLEN, Z_WAITOK | Z_ZERO | Z_NOFAIL);
++		err = vn_getpath(vp, path, &len);
++		vnode_put(vp);
++		if (err == 0 && strnstr(path, ".appex/", MAXPATHLEN) == NULL) {
++			err = ENOENT;
++		}
++		kfree_data(path, MAXPATHLEN);
++		if (err) {
++			return ENOENT;
++		}
++		return a[3] < sizeof(home) ? ERANGE : copyout(home, a[2], sizeof(home));
++	}
+ 	switch (call) {
+-	case 4:         /* container path (audit token / pid) */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
