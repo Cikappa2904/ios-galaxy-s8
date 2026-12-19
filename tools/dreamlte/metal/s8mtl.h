@@ -189,7 +189,8 @@ int s8_texture_ref(S8Texture *t, struct s8d_texture *out);
 /* One recorded pass: render passes run on the GPU (s8mtl_draw.c), blits
  * on the CPU. */
 struct s8_pass {
-	int kind;               /* 1 render, 2 blit copy buffer, 3 blit copy texture */
+	int kind;               /* 1 render, 2 blit copy buffer, 3 blit copy texture,
+				 * 4 CPU rescale of a 'w30r' surface (VideoToolbox kernel) */
 	int gpu;                /* render: s8d pass index, -1 none */
 	id target;              /* S8Texture, retained */
 	NSUInteger load;
@@ -238,6 +239,7 @@ struct s8_pass {
 #define S8_CS_SLOTS 8
 @interface S8ComputeEncoder : _MTLCommandEncoder <MTLComputeCommandEncoder> {
 	id _pipeline;           /* S8ComputePipelineState, not retained (dispatch log) */
+	S8CommandBuffer *_cb;   /* not retained, as in the other encoders */
 	/* bindings since the last dispatch, for the VideoToolbox dispatch log (retained) */
 	id _tex[S8_CS_SLOTS], _buf[S8_CS_SLOTS];
 	NSUInteger _bufOff[S8_CS_SLOTS], _bytesLen[S8_CS_SLOTS];

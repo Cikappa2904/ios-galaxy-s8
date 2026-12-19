@@ -117,5 +117,6 @@ void s8d_set_blend_color(struct s8d_cmdbuf *cb, float r, float g, float b, float
 void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned count,
     unsigned instances, unsigned index_size, uint64_t index_gpu, const void *index_cpu);
 
-/* Runs one recorded pass on the GPU (synchronously). 0 on success. */
-int s8d_pass_execute(struct s8d_cmdbuf *cb, int pass);
+/* Runs one recorded pass on the GPU (synchronously), and the vertex work of
+ * pass next (-1: none), the one executed right after it. 0 on success. */
+int s8d_pass_execute(struct s8d_cmdbuf *cb, int pass, int next);

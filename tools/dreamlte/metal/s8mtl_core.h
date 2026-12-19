@@ -33,7 +33,8 @@ struct s8_perf {
 	/* command buffer created -> committed, and end of one's execution ->
 	 * creation of the next (gaps under 100 ms only: animation) */
 	uint64_t open_ns, gap_ns, slot_ns;      /* slot: commits waiting for the GPU queue */
-	unsigned gaps;
+	uint64_t over_us;       /* two GPU jobs at once (pairs) */
+	unsigned gaps, pairs;
 	uint64_t check_bytes;   /* CPU images hashed instead of copied */
 	unsigned cbs, passes, full, preload, maps, flushes, late, blits, enc, draws;
 };

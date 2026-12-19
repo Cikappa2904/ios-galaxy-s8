@@ -76,6 +76,8 @@ void s8_perf_tick(void)
 	s8_log("MTL perf %s open %llu ms, gaps %u %llu ms, queue full %llu ms", getprogname(),
 	    (unsigned long long)(p.open_ns / 1000000), p.gaps, (unsigned long long)(p.gap_ns / 1000000),
 	    (unsigned long long)(p.slot_ns / 1000000));
+	s8_log("MTL perf %s pairs %u, %llu ms of overlap", getprogname(), p.pairs,
+	    (unsigned long long)(p.over_us / 1000));
 	since = now;
 }
 

@@ -274,6 +274,7 @@ static struct {
 	struct s8_shader *shaders;      /* parsed on first use */
 	uint8_t *parsed;
 	s8_mem tiler_heap;
+	s8_mem tiler_heap2;             /* the next pass's, while this one's is read (s8_pair) */
 	s8_mem tls;
 	uint32_t tls_per_thread;        /* the size tls was made for */
 	s8_mem statics;                 /* sample positions, null texture */
@@ -292,6 +293,7 @@ static struct {
 	bool selftesting;
 	bool stress_heapclear;          /* stress test: zero the tiler heap's first MiB per pass */
 	uint32_t heap_size;             /* tiler heap bytes */
+	bool pair;                      /* a pass's vertex work runs during the last one's fragment work */
 	unsigned heap_peak_mb;          /* highest canary the tiler overwrote */
 } s8g = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
@@ -485,6 +487,7 @@ int s8d_init(void)
 		return r;
 	}
 	s8g.state = -1;
+	s8g.pair = true;
 #ifndef S8_TEST
 	/* boot-arg s8draw=0 keeps stage 2 (no GPU draws) without a rebuild */
 	char args[1024] = "";
@@ -497,6 +500,7 @@ int s8d_init(void)
 	s8g.no_spec = strstr(args, "s8spec=0") != NULL;
 	s8g.full_copy = strstr(args, "s8fullcopy=1") != NULL;
 	s8g.canaries = s8_diag_enabled();
+	s8g.pair = strstr(args, "s8pair=0") == NULL;
 	if (s8g.no_spec)
 		s8_log("MTL draw: specialised shaders off (s8spec=0)");
 	s8g.idx_copy = strstr(args, "s8idxcopy=1") != NULL;
@@ -589,13 +593,15 @@ int s8d_init(void)
 	}
 	s8g.null_texture_desc = s8g.statics.gpu + 0x480;
 	s8g.tiler_features = info.tiler_features;
+	s8g.pair &= (info.ready & S8MALI_READY_PAIR) != 0;
 	s8g.core_id_range = util_last_bit(info.shader_present);
 	/* Thread storage instances per core (Mesa pan_query_thread_tls_alloc):
 	 * the S8's G71 reads THREAD_TLS_ALLOC 0, THREAD_MAX_THREADS 0x180. */
 	s8g.threads_per_core = 384;
 	s8g.state = 1;
-	s8_log("MTL draw: %u shaders in the cache, tiler heap %u MiB, %u cores",
-	    s8g.count, S8_TILER_HEAP >> 20, util_bitcount(info.shader_present));
+	s8_log("MTL draw: %u shaders in the cache, tiler heap %u MiB, %u cores, overlap %s",
+	    s8g.count, S8_TILER_HEAP >> 20, util_bitcount(info.shader_present),
+	    s8g.pair ? "on" : "off");
 out:
 	pthread_mutex_unlock(&s8g.lock);
 	return s8g.state > 0 ? 0 : -1;
@@ -1175,6 +1181,9 @@ struct s8_pass {
 	struct s8_ptr tiler_ctx, tiler_heap, tls, fragment, preload_dcd;
 	uint32_t tls_size;
 	unsigned skipped;
+	int state;                      /* 0 new, 1 vertex/tiler chain done, -1 failed */
+	bool vtex;                      /* a vertex shader samples a texture */
+	unsigned heap;                  /* 0 tiler_heap, 1 tiler_heap2 */
 #define S8_PASS_PIPES 8
 	unsigned pipes[S8_PASS_PIPES], npipes;  /* pipelines drawn with (slow pass log) */
 #define S8_LOG_JOBS 8
@@ -2158,6 +2167,8 @@ static void s8_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsign
 
 	uint64_t vs_ubos = s8_ubo_table(cb, vst, pl->vs, pl->vs_fc, pl->vs_fc_size, sv[0].gpu);
 	uint64_t fs_ubos = s8_ubo_table(cb, fst, pl->fs, pl->fs_fc, pl->fs_fc_size, sv[1].gpu);
+	for (unsigned t = 0; t < S8D_MAX_TEXTURES; t++)
+		p->vtex |= vst->texture_set[t];
 	uint64_t vs_tex = s8_texture_table(cb, vst, pl->vs), fs_tex = s8_texture_table(cb, fst, pl->fs);
 	uint64_t vs_smp = s8_sampler_table(cb, vst, pl->vs), fs_smp = s8_sampler_table(cb, fst, pl->fs);
 	/* fragment shaders that store to images (their RSD attribute count is
@@ -2357,10 +2368,33 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 
 /* ---- execution ---- */
 
-static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass_draws,
+static int s8_submit_report(int rc, const struct s8mali_submit *s, const char *what, unsigned pass_draws,
     const struct s8_ptr *jobs, unsigned njobs)
 {
 	static unsigned faults;
+	if (rc != 0 || s->result != 0) {
+		if (faults++ < 30) {
+			s8_log("MTL %s job chain failed: result %u js 0x%x irq 0x%x fault 0x%x at 0x%llx (%u draws)",
+			    what, s->result, s->js_status, s->irq_rawstat, s->as_fault,
+			    (unsigned long long)s->as_fault_addr, pass_draws);
+			/* Job headers as the GPU left them: exception status,
+			 * first incomplete task, fault pointer (the address the
+			 * job could not access), type. */
+			for (unsigned i = 0; i < njobs; i++) {
+				const volatile uint32_t *h = jobs[i].cpu;
+				s8_log("MTL   job %u at 0x%llx: type %u exc 0x%x task 0x%x fault ptr 0x%llx",
+				    i, (unsigned long long)jobs[i].gpu, (h[4] >> 1) & 0x7f, h[0], h[1],
+				    (unsigned long long)h[2] | (unsigned long long)h[3] << 32);
+			}
+		}
+		return -1;
+	}
+	return 0;
+}
+
+static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass_draws,
+    const struct s8_ptr *jobs, unsigned njobs, uint32_t *elapsed_us)
+{
 	struct s8mali_submit s = { .jc = jc, .slot = slot, .timeout_ms = 2000 };
 	/*
 	 * Descriptors, indices, vertex data and the late copies are written
@@ -2380,24 +2414,9 @@ static int s8_submit(uint64_t jc, unsigned slot, const char *what, unsigned pass
 #ifdef __aarch64__
 	__asm__ volatile("dsb sy" ::: "memory");
 #endif
-	if (rc != 0 || s.result != 0) {
-		if (faults++ < 30) {
-			s8_log("MTL %s job chain failed: result %u js 0x%x irq 0x%x fault 0x%x at 0x%llx (%u draws)",
-			    what, s.result, s.js_status, s.irq_rawstat, s.as_fault,
-			    (unsigned long long)s.as_fault_addr, pass_draws);
-			/* Job headers as the GPU left them: exception status,
-			 * first incomplete task, fault pointer (the address the
-			 * job could not access), type. */
-			for (unsigned i = 0; i < njobs; i++) {
-				const volatile uint32_t *h = jobs[i].cpu;
-				s8_log("MTL   job %u at 0x%llx: type %u exc 0x%x task 0x%x fault ptr 0x%llx",
-				    i, (unsigned long long)jobs[i].gpu, (h[4] >> 1) & 0x7f, h[0], h[1],
-				    (unsigned long long)h[2] | (unsigned long long)h[3] << 32);
-			}
-		}
-		return -1;
-	}
-	return 0;
+	if (elapsed_us != NULL)
+		*elapsed_us = s.elapsed_us;
+	return s8_submit_report(rc, &s, what, pass_draws, jobs, njobs);
 }
 
 /*
@@ -2588,19 +2607,15 @@ static int s8_preload(struct s8d_cmdbuf *cb, struct s8_pass *p)
 	return 0;
 }
 
-int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
+/* The pass's descriptors, with tiler heap 0 or 1. 0 on success. */
+static int s8_pass_setup(struct s8d_cmdbuf *cb, struct s8_pass *p, unsigned heap)
 {
-	static unsigned logged;
-	if (cb == NULL || idx < 0 || (unsigned)idx >= cb->npasses)
-		return -1;
-	struct s8_pass *p = &cb->passes[idx];
-	if (!p->valid)
-		return -1;
 	uint32_t wb = 0, internal = 0, sw = 0;
 	if (!s8_rt_formats(p->format, &wb, &internal, &sw))
 		return -1;
 	unsigned w = p->target.width, h = p->target.height;
-	uint64_t t0 = s8_now_ns();
+	const s8_mem *hm = heap ? &s8g.tiler_heap2 : &s8g.tiler_heap;
+	p->heap = heap;
 
 	/* Thread storage. */
 	struct pan_tls_info tls = { 0 };
@@ -2614,9 +2629,9 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 	if (p->draws) {
 		pan_pack((struct mali_tiler_heap_packed *)p->tiler_heap.cpu, TILER_HEAP, cfg) {
 			cfg.size = S8_TILER_HEAP;
-			cfg.base = s8g.tiler_heap.gpu;
-			cfg.bottom = s8g.tiler_heap.gpu;
-			cfg.top = s8g.tiler_heap.gpu + S8_TILER_HEAP;
+			cfg.base = hm->gpu;
+			cfg.bottom = hm->gpu;
+			cfg.top = hm->gpu + S8_TILER_HEAP;
 		}
 		unsigned max_levels = (s8g.tiler_features >> 8) & 0xf;
 		pan_pack((struct mali_tiler_context_packed *)p->tiler_ctx.cpu, TILER_CONTEXT, cfg) {
@@ -2686,6 +2701,73 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 		cfg.framebuffer = p->fbd.gpu | 1;     /* MFBD, one RT, no ZS/CRC extension */
 	}
 
+	return 0;
+}
+
+static struct s8_pass *s8_pass_at(struct s8d_cmdbuf *cb, int idx)
+{
+	if (cb == NULL || idx < 0 || (unsigned)idx >= cb->npasses || !cb->passes[idx].valid)
+		return NULL;
+	return &cb->passes[idx];
+}
+
+/*
+ * Can q's vertex/tiler chain run while p's fragment job does? Only when its
+ * vertex shaders sample no texture (p's target may be one of them), the
+ * thread storage is already as large as both need (growing it would free
+ * what the running job uses) and the second tiler heap is there.
+ */
+static bool s8_can_pair(const struct s8_pass *p, const struct s8_pass *q)
+{
+	if (!s8g.pair || s8g.canaries || s8g.stress_heapclear || s8w.heapclr || q == NULL || q->state != 0 ||
+	    q->draws == 0 || q->vtex || s8g.selftesting)
+		return false;
+	uint32_t tls = p->tls_size > q->tls_size ? p->tls_size : q->tls_size;
+	if (p->state == 1 && tls > s8g.tls_per_thread)
+		return false;           /* p's descriptors already point to it */
+	s8_tls(tls);
+	if (s8g.tiler_heap2.cpu == NULL && s8_mem_alloc(&s8g.tiler_heap2, S8_TILER_HEAP, 4096) != 0) {
+		s8_log("MTL draw: no second tiler heap, passes run one by one");
+		s8g.pair = false;
+		return false;
+	}
+	return true;
+}
+
+/* p's fragment job, and q's vertex/tiler chain (NULL: none) next to it. */
+static int s8_submit_fragment(struct s8_pass *p, struct s8_pass *q, uint32_t *us, uint32_t *q_us)
+{
+	if (q == NULL)
+		return s8_submit(p->fragment.gpu, 0, "fragment", p->draws, &p->fragment, 1, us);
+	struct s8mali_submit2 s = { .job = {
+		{ .jc = p->fragment.gpu, .slot = 0, .timeout_ms = 2000 },
+		{ .jc = q->jc.first_job, .slot = 1, .timeout_ms = 2000 },
+	} };
+#ifdef __aarch64__
+	__asm__ volatile("dsb sy" ::: "memory");        /* as in s8_submit */
+#endif
+	int rc = ioctl(s8_fd(), S8MALI_SUBMIT2, &s);
+#ifdef __aarch64__
+	__asm__ volatile("dsb sy" ::: "memory");
+#endif
+	*us = s.job[0].elapsed_us;
+	*q_us = s.job[1].elapsed_us;
+	q->state = s8_submit_report(rc, &s.job[1], "vertex/tiler", q->draws, q->jobs, q->njobs) == 0 ? 1 : -1;
+	return s8_submit_report(rc, &s.job[0], "fragment", p->draws, &p->fragment, 1);
+}
+
+int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx, int next)
+{
+	static unsigned logged;
+	struct s8_pass *p = s8_pass_at(cb, idx), *q = s8_pass_at(cb, next);
+	if (p == NULL || p->state < 0)
+		return -1;
+	unsigned w = p->target.width, h = p->target.height;
+	uint64_t t0 = s8_now_ns();
+	bool pair = s8_can_pair(p, q);          /* first: it may grow the thread storage */
+	if (p->state == 0 && s8_pass_setup(cb, p, 0) != 0)
+		return -1;
+
 	/* canaries at every MiB of the tiler heap: after the pass, the highest
 	 * one overwritten tells how much of it the tiler used */
 	volatile uint32_t *hc = s8g.canaries ? (volatile uint32_t *)s8g.tiler_heap.cpu : NULL;
@@ -2695,14 +2777,17 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 	if (p->draws && hc != NULL)
 		for (unsigned k = 1; k < heap_mb; k++)
 			hc[(k << 20) / 4] = 0x5838c0deu ^ k;
-	if (p->draws && s8_submit(p->jc.first_job, 1, "vertex/tiler", p->draws, p->jobs, p->njobs) != 0) {
+	if (p->draws && p->state == 0 && s8_submit(p->jc.first_job, 1, "vertex/tiler", p->draws, p->jobs, p->njobs, NULL) != 0) {
 		s8_log_layout(p);
 		const volatile uint32_t *h = p->njobs ? p->jobs[0].cpu : NULL;
 		s8_dump(p->jc.first_job, 1, p->jc.first_job, h ? (h[2] | (uint64_t)h[3] << 32) : 0);
 		return -1;
 	}
 	uint64_t t1 = s8_now_ns();
-	if (s8_submit(p->fragment.gpu, 0, "fragment", p->draws, &p->fragment, 1) != 0) {
+	if (pair && s8_pass_setup(cb, q, !p->heap) != 0)
+		pair = false;
+	uint32_t f_us = 0, q_us = 0;
+	if (s8_submit_fragment(p, pair ? q : NULL, &f_us, &q_us) != 0) {
 		s8_log_layout(p);
 		const volatile uint32_t *h = p->fragment.cpu;     /* header: fault pointer at +8 */
 		s8_dump(p->fragment.gpu, 0, p->draws ? p->jc.first_job : 0, h[2] | (uint64_t)h[3] << 32);
@@ -2724,6 +2809,10 @@ int s8d_pass_execute(struct s8d_cmdbuf *cb, int idx)
 				s8_log("MTL tiler heap: pass %ux%u load %u, %u draws: about %u of %u MiB used%s", w, h, p->load,
 				    p->draws, used, heap_mb, used + 1 >= heap_mb ? " (FULL)" : "");
 		}
+	}
+	if (pair) {
+		s8_perf.pairs++;
+		s8_perf.over_us += f_us < q_us ? f_us : q_us;
 	}
 	s8_perf.passes++;
 	s8_perf.full += w * h >= 1000000;
@@ -2807,7 +2896,7 @@ static void s8_preload_bench(s8_mem *rt, s8_mem *vb, s8_mem *ib, struct s8d_pipe
 			s8d_draw(cb, 3, 0, 6, 1, 2, ib->gpu, ib->cpu);
 			s8d_pass_end(cb);
 			uint64_t f0 = s8_perf.frag_ns;
-			bool ok = pass >= 0 && s8d_pass_execute(cb, pass) == 0;
+			bool ok = pass >= 0 && s8d_pass_execute(cb, pass, -1) == 0;
 			uint64_t ns = s8_perf.frag_ns - f0;
 			s8d_cmdbuf_free(cb);
 			if (ok)
@@ -2886,7 +2975,7 @@ static void s8_deriv_test(s8_mem *rt, s8_mem *vb)
 		s8d_set_viewport(cb, 0, 0, W, H, 0, 1);
 		s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
 		s8d_pass_end(cb);
-		int r = pass >= 0 ? s8d_pass_execute(cb, pass) : -1;
+		int r = pass >= 0 ? s8d_pass_execute(cb, pass, -1) : -1;
 		s8d_cmdbuf_free(cb);
 		s8d_pipeline_free(pl);
 		static uint32_t px[W * H];
@@ -2998,7 +3087,7 @@ static void s8d_selftest(void)
 			s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
 		}
 		s8d_pass_end(cb);
-		int r = pass >= 0 ? s8d_pass_execute(cb, pass) : -1;
+		int r = pass >= 0 ? s8d_pass_execute(cb, pass, -1) : -1;
 		s8d_cmdbuf_free(cb);
 		uint32_t c = px[(H / 2) * W + W / 2], e = px[3 * W + 3];
 		bool ok = r == 0 && c == t[i].expect && e == t[i].expect;
@@ -3047,7 +3136,7 @@ static void s8d_selftest(void)
 			s8d_set_viewport(cb, 0, 0, W, H, 0, 1);
 			s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
 			s8d_pass_end(cb);
-			int r = pass >= 0 ? s8d_pass_execute(cb, pass) : -1;
+			int r = pass >= 0 ? s8d_pass_execute(cb, pass, -1) : -1;
 			s8d_cmdbuf_free(cb);
 			volatile uint32_t *ip = img.cpu;
 			uint32_t c = ip[(H / 2) * W + W / 2], e = ip[3 * W + 3];
@@ -3106,7 +3195,7 @@ static void s8d_selftest(void)
 				s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
 			}
 			s8d_pass_end(cb);
-			int r = pass >= 0 ? s8d_pass_execute(cb, pass) : -1;
+			int r = pass >= 0 ? s8d_pass_execute(cb, pass, -1) : -1;
 			s8d_cmdbuf_free(cb);
 			volatile uint16_t *h = rt16.cpu;
 			bool ok = r == 0;
@@ -3260,7 +3349,7 @@ static void s8d_selftest(void)
 									s8d_draw(cb, 3, 0, 6, 1, 2, sib.gpu, sib.cpu);
 							}
 							s8d_pass_end(cb);
-							int fail = pass < 0 || s8d_pass_execute(cb, pass) != 0;
+							int fail = pass < 0 || s8d_pass_execute(cb, pass, -1) != 0;
 							s8d_cmdbuf_free(cb);
 							volatile uint32_t *px = srt.cpu;
 							unsigned missing = 0, bad = 0;

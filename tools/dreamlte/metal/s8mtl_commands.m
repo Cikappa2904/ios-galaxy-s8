@@ -502,6 +502,106 @@ static void s8_shot(S8Texture *t)
 
 void s8_shadow_refresh(void);
 void s8_xr_convert(S8Texture *t, BOOL to10);
+uint32_t IOSurfaceGetPixelFormat(void *surface);
+size_t IOSurfaceGetWidth(void *surface);
+size_t IOSurfaceGetHeight(void *surface);
+void *dispatch_get_global_queue(long identifier, unsigned long flags);
+void dispatch_apply_f(size_t iterations, void *queue, void *context, void (*work)(void *, size_t));
+
+/*
+ * Bilinear rescale between two 'w30r' surfaces, in the 10-bit layout
+ * (r << 20 | g << 10 | b, extended range): what VideoToolbox's kernel does
+ * for SpringBoard's wallpaper. A source still in the BGRA8 layout (alpha
+ * bits 11: drawn by this process and not converted yet) is read as such.
+ */
+struct s8_scale_job {
+	const uint8_t *s; uint8_t *d;
+	size_t sw, sh, srow, dw, dh, drow;
+	BOOL bgra;
+};
+#define S8_SCALE_BANDS 16
+
+static inline void s8_w30r_rgb(uint32_t v, BOOL bgra, int c[3])
+{
+	if (bgra) {     /* to the 10-bit code: 384 + 2 c */
+		c[0] = 384 + 2 * (int)((v >> 16) & 0xff);
+		c[1] = 384 + 2 * (int)((v >> 8) & 0xff);
+		c[2] = 384 + 2 * (int)(v & 0xff);
+	} else {
+		c[0] = (int)((v >> 20) & 0x3ff);
+		c[1] = (int)((v >> 10) & 0x3ff);
+		c[2] = (int)(v & 0x3ff);
+	}
+}
+
+static void s8_scale_band(void *ctx, size_t band)
+{
+	const struct s8_scale_job *j = ctx;
+	const size_t y1 = j->dh * (band + 1) / S8_SCALE_BANDS;
+	/* 16.16 fixed point, pixel centres */
+	const int64_t fx = ((int64_t)j->sw << 16) / (int64_t)j->dw, fy = ((int64_t)j->sh << 16) / (int64_t)j->dh;
+	for (size_t y = j->dh * band / S8_SCALE_BANDS; y < y1; y++) {
+		int64_t syf = (int64_t)y * fy + fy / 2 - 0x8000;
+		if (syf < 0)
+			syf = 0;
+		size_t sy0 = (size_t)(syf >> 16), sy1 = sy0 + 1 < j->sh ? sy0 + 1 : sy0;
+		int wy = (int)((syf >> 8) & 0xff);
+		const uint32_t *r0 = (const uint32_t *)(const void *)(j->s + sy0 * j->srow);
+		const uint32_t *r1 = (const uint32_t *)(const void *)(j->s + sy1 * j->srow);
+		uint32_t *out = (uint32_t *)(void *)(j->d + y * j->drow);
+		for (size_t x = 0; x < j->dw; x++) {
+			int64_t sxf = (int64_t)x * fx + fx / 2 - 0x8000;
+			if (sxf < 0)
+				sxf = 0;
+			size_t sx0 = (size_t)(sxf >> 16), sx1 = sx0 + 1 < j->sw ? sx0 + 1 : sx0;
+			int wx = (int)((sxf >> 8) & 0xff);
+			int a[3], b[3], c[3], e[3], o[3];
+			s8_w30r_rgb(r0[sx0], j->bgra, a);
+			s8_w30r_rgb(r0[sx1], j->bgra, b);
+			s8_w30r_rgb(r1[sx0], j->bgra, c);
+			s8_w30r_rgb(r1[sx1], j->bgra, e);
+			for (int k = 0; k < 3; k++) {
+				int top = a[k] * (256 - wx) + b[k] * wx, bot = c[k] * (256 - wx) + e[k] * wx;
+				o[k] = (top * (256 - wy) + bot * wy + 32768) >> 16;
+			}
+			out[x] = (uint32_t)o[0] << 20 | (uint32_t)o[1] << 10 | (uint32_t)o[2];
+		}
+	}
+}
+
+static void s8_w30r_scale(S8Texture *s, S8Texture *d)
+{
+	static unsigned logged;
+	uint64_t t0 = s8_now_ns();
+	size_t sw = IOSurfaceGetWidth(s->_iosurface), sh = IOSurfaceGetHeight(s->_iosurface);
+	size_t dw = IOSurfaceGetWidth(d->_iosurface), dh = IOSurfaceGetHeight(d->_iosurface);
+	if (sw == 0 || sh == 0 || dw == 0 || dh == 0 || sw * 4 > s->_rowBytes || dw * 4 > d->_rowBytes) {
+		if (logged++ < 20)
+			s8_log("MTL vt scale: skipped, %zux%zu bpr %lu -> %zux%zu bpr %lu", sw, sh,
+			    (unsigned long)s->_rowBytes, dw, dh, (unsigned long)d->_rowBytes);
+		return;
+	}
+	s8_surface_sync(s);
+	/* layout of the source: alpha bits 11 in the BGRA8 one, 00 in the 10-bit one */
+	unsigned bgra = 0, lit = 0;
+	for (unsigned k = 0; k < 64; k++) {
+		uint32_t v;
+		memcpy(&v, s->_cpu + (sh * (2 * k + 1) / 128) * s->_rowBytes + (sw * ((k * 37) % 64 * 2 + 1) / 128) * 4, 4);
+		bgra += (v >> 30) == 3;
+		int c[3];
+		s8_w30r_rgb(v, (v >> 30) == 3, c);
+		lit += c[0] > 400 || c[1] > 400 || c[2] > 400;
+	}
+	struct s8_scale_job j = { s->_cpu, d->_cpu, sw, sh, s->_rowBytes, dw, dh, d->_rowBytes, bgra > 32 };
+	dispatch_apply_f(S8_SCALE_BANDS, dispatch_get_global_queue(0x21, 0), &j, s8_scale_band);
+	s8_surface_sync(d);
+	s8_perf.blit_ns += s8_now_ns() - t0;
+	s8_perf.blits++;
+	if (logged++ < 20)
+		s8_log("MTL vt scale surf %u %zux%zu -> surf %u %zux%zu on the CPU: %llu us, source %s, %u/64 samples lit",
+		    IOSurfaceGetID(s->_iosurface), sw, sh, IOSurfaceGetID(d->_iosurface), dw, dh,
+		    (unsigned long long)((s8_now_ns() - t0) / 1000), bgra > 32 ? "BGRA8" : "10-bit", lit);
+}
 
 /* At the commit: the last CPU writes into the copies the GPU reads. */
 - (void)s8_prepare
@@ -553,7 +653,10 @@ void s8_xr_convert(S8Texture *t, BOOL to10);
 		struct s8_pass *p = &_passes[i];
 		if (p->kind == 1) {
 			draws += p->draws;
-			if (p->gpu >= 0 && s8d_pass_execute(_draw, p->gpu) == 0) {
+			/* the next pass's vertex work at the same time, unless the CPU
+			 * looks at or works on textures in between */
+			int next = i + 1 < _npasses && _passes[i + 1].kind == 1 && !app ? _passes[i + 1].gpu : -1;
+			if (p->gpu >= 0 && s8d_pass_execute(_draw, p->gpu, next) == 0) {
 				gpu++;
 				s8_shot(p->target);
 				/* snapshot frames of an app (8 passes or more): the screen
@@ -602,6 +705,18 @@ void s8_xr_convert(S8Texture *t, BOOL to10);
 			s8_surface_sync(d);
 			s8_perf.blit_ns += s8_now_ns() - b0;
 			s8_perf.blits++;
+			blits++;
+		} else if (p->kind == 4) {
+			/* a render pass of this buffer may have drawn the source:
+			 * the 10-bit layout first (the CPU reader's) */
+			S8Texture *s = p->src;
+			for (unsigned k = 0; k < i; k++) {
+				S8Texture *tg = _passes[k].kind == 1 ? _passes[k].target : nil;
+				if (tg != nil && tg->_iosurface != NULL &&
+				    IOSurfaceGetID(tg->_iosurface) == IOSurfaceGetID(s->_iosurface))
+					s8_xr_convert(tg, YES);
+			}
+			s8_w30r_scale(p->src, p->dst);
 			blits++;
 		}
 	}
@@ -949,7 +1064,6 @@ const char *getprogname(void);
  * by VTMTSComputeFunction) get 16 more, with their function constants and
  * every binding. */
 static unsigned s8_dispatches, s8_vt_dispatches;
-uint32_t IOSurfaceGetPixelFormat(void *surface);
 
 static void s8_log_hex(const char *what, NSUInteger i, const uint8_t *p, NSUInteger n)
 {
@@ -989,10 +1103,45 @@ S8_FORWARDING
 	[super dealloc];
 }
 
+- (instancetype)initWithCommandBuffer:(id)cb
+{
+	self = [super initWithCommandBuffer:cb];
+	if (self != nil)
+		_cb = cb;
+	return self;
+}
+
+/*
+ * VideoToolbox's pixel transfer between two 'w30r' surfaces (constants @0
+ * and @2 both 'w30r'): texture 0 is the source (RGB10A2 view), texture 1
+ * the destination (RGBA32Uint view, 4 pixels a texel). Boot canvas4 logged
+ * only this one in SpringBoard: the screen-sized wallpaper picture scaled
+ * by 0.7 (1080x2220 -> 756x1554; 1440x2960 -> 1007x2072 at full size).
+ * Kernels do not run on the GPU yet, so it is done on the CPU, in order
+ * with the rest of the command buffer.
+ */
+static BOOL s8_vt_w30r_scale(S8ComputePipelineState *p, id src, id dst)
+{
+	if (p == nil || strncmp(p->_name, "VTMTSComputeFunction", 20) != 0 ||
+	    strncmp(p->_constants, "@0=0x77333072;@1=0x0;@2=0x77333072;", 35) != 0)
+		return NO;
+	if (![src isKindOfClass:[S8Texture class]] || ![dst isKindOfClass:[S8Texture class]])
+		return NO;
+	S8Texture *s = src, *d = dst;
+	return s->_iosurface != NULL && d->_iosurface != NULL && s->_cpu != NULL && d->_cpu != NULL &&
+	    IOSurfaceGetPixelFormat(s->_iosurface) == 0x77333072 && IOSurfaceGetPixelFormat(d->_iosurface) == 0x77333072;
+}
+
 - (void)s8_dispatch:(const char *)how groups:(MTLSize)g threads:(MTLSize)t
 {
 	S8ComputePipelineState *p = _pipeline;
 	BOOL vt = p != nil && strncmp(p->_name, "VTMTS", 5) == 0;
+	if (vt && s8_vt_w30r_scale(p, _tex[0], _tex[1])) {
+		struct s8_pass *q = [_cb s8_pass:[_cb s8_newPass]];
+		q->kind = 4;
+		q->src = [_tex[0] retain];
+		q->dst = [_tex[1] retain];
+	}
 	if (vt ? s8_vt_dispatches++ < 16 : s8_dispatches++ < 40) {
 		s8_log("MTL dispatch %.40s %s %lux%lux%lu x %lux%lux%lu [%s]", p ? p->_name : "-", how,
 		    (unsigned long)g.width, (unsigned long)g.height, (unsigned long)g.depth, (unsigned long)t.width,

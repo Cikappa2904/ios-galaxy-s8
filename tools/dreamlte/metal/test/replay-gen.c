@@ -292,7 +292,7 @@ static void suite_pass(struct s8d_pipeline *p, const struct s8d_texture *rt, s8_
 	s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);            /* triangle strip over the target */
 	s8d_pass_end(cb);
 	probe_next = rt->gpu + (uint64_t)(rt->height / 2) * rt->row_bytes + (rt->width / 2) * 4;
-	if (s8d_pass_execute(cb, idx) != 0)
+	if (s8d_pass_execute(cb, idx, -1) != 0)
 		failures++;
 	s8d_cmdbuf_free(cb);
 }
@@ -322,7 +322,7 @@ static void pass(struct s8d_pipeline *p, const struct s8d_texture *rt, unsigned 
 	}
 	s8d_pass_end(cb);
 	probe_next = rt->gpu + (uint64_t)(rt->height / 2) * rt->row_bytes + (rt->width / 2) * 4;
-	if (s8d_pass_execute(cb, idx) != 0)
+	if (s8d_pass_execute(cb, idx, -1) != 0)
 		failures++;
 	s8d_cmdbuf_free(cb);
 }

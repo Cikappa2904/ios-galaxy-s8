@@ -26,7 +26,7 @@
 static uint8_t *mem;
 static uint64_t used;
 static struct pandecode_context *dec;
-static int submits, failures;
+static int pairs, submits, failures;
 static uint64_t region_gpu[64], region_size[64];
 static unsigned nregions;
 
@@ -93,9 +93,16 @@ int ioctl(int fd, unsigned long req, ...)
 		i->gpu_id = 0x60a00001;
 		i->shader_present = 0x17771777;
 		i->tiler_features = 0x809;
-		i->ready = 1;
+		i->ready = getenv("S8_NOPAIR") ? 1 : 1 | S8MALI_READY_PAIR;
 		i->heap_free = S8T_SIZE;
 		return 0;
+	}
+	if (req == S8MALI_SUBMIT2) {
+		struct s8mali_submit2 *t = arg;
+		printf("---- pair\n");
+		pairs++;
+		ioctl(0, S8MALI_SUBMIT, &t->job[0]);
+		return ioctl(0, S8MALI_SUBMIT, &t->job[1]);
 	}
 	if (req == S8MALI_SUBMIT) {
 		struct s8mali_submit *s = arg;
@@ -186,8 +193,37 @@ int main(int argc, char **argv)
 		uint16_t idx[6] = { 0, 1, 2, 2, 1, 3 };
 		s8d_draw(cb, 3, 0, 6, 1, 2, 0, idx);             /* indexed triangles */
 		s8d_pass_end(cb);
-		if (s8d_pass_execute(cb, pass) != 0)
+		if (s8d_pass_execute(cb, pass, -1) != 0)
 			failures++;
+		s8d_cmdbuf_free(cb);
+	}
+	/* three passes in a row; the third has textured vertices: not paired */
+	{
+		struct s8d_cmdbuf *cb = s8d_cmdbuf_new();
+		double clear[4] = { 0, 0, 1, 1 };
+		int id[3];
+		for (int k = 0; k < 3; k++) {
+			id[k] = s8d_pass_begin(cb, &rt, k ? 1 : 2, clear);
+			s8d_set_pipeline(cb, p);
+			s8d_set_buffer(cb, S8D_STAGE_VERTEX, 0, vbuf.gpu, vbuf.cpu, 64);
+			s8d_set_bytes(cb, S8D_STAGE_VERTEX, 1, scale, sizeof(scale));
+			s8d_set_bytes(cb, S8D_STAGE_FRAGMENT, 0, colour, sizeof(colour));
+			s8d_set_texture(cb, S8D_STAGE_FRAGMENT, 0, &tex);
+			if (k == 2)
+				s8d_set_texture(cb, S8D_STAGE_VERTEX, 0, &tex);
+			s8d_set_sampler(cb, S8D_STAGE_FRAGMENT, 0, &smp);
+			s8d_set_viewport(cb, 0, 0, 256, 128, 0, 1);
+			s8d_draw(cb, 4, 0, 4, 1, 0, 0, NULL);
+			s8d_pass_end(cb);
+		}
+		int before = submits;
+		pairs = 0;
+		for (int k = 0; k < 3; k++)
+			if (s8d_pass_execute(cb, id[k], k < 2 ? id[k + 1] : -1) != 0)
+				failures++;
+		if (submits - before != 6 || pairs != (getenv("S8_NOPAIR") ? 0 : 1))
+			failures++;
+		printf("==== overlap: %d jobs, %d pairs\n", submits - before, pairs);
 		s8d_cmdbuf_free(cb);
 	}
 	printf("==== %d submits, %d failures\n", submits, failures);

@@ -58,4 +58,4 @@ void s8d_draw(struct s8d_cmdbuf *cb, unsigned prim, unsigned start, unsigned cou
 {
 	(void)cb; (void)prim; (void)start; (void)count; (void)n; (void)isz; (void)ig; (void)ic;
 }
-int s8d_pass_execute(struct s8d_cmdbuf *cb, int pass) { (void)cb; (void)pass; return -1; }
+int s8d_pass_execute(struct s8d_cmdbuf *cb, int pass, int next) { (void)cb; (void)pass; (void)next; return -1; }
