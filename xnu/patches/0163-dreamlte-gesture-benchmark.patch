@@ -1,0 +1,448 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 8812ca4..c2cb129 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -805,6 +805,7 @@ struct sweet_log_header {
+ #if defined(DREAMLTE)
+ #define S8CMD_OFFSET            4064u
+ extern void s8_autotwrp_once(uint32_t secs);    /* osfmk/kern/s8_load.c */
++extern void s8_test_start(void);                /* osfmk/kern/s8_prof.c */
+ #endif
+ 
+ static void
+@@ -823,7 +824,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	 * u32 seconds, u32 ~seconds. Go back to TWRP after that long. The first
+ 	 * flush below clears the block, so the next boot stays in iOS.
+ 	 */
+-	struct { char magic[8]; uint32_t secs, check; } cmd = { };
++	struct { char magic[8]; uint32_t secs, check; char test[8]; } cmd = { };
+ 	lck_mtx_lock(&sweet_ufs_lock);
+ 	if (ufs_read_blocks(base, 1) == 0) {
+ 		memcpy(&cmd, (char *)bounce + S8CMD_OFFSET, sizeof(cmd));
+@@ -832,6 +833,9 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	if (memcmp(cmd.magic, "S8CMD1\0", sizeof(cmd.magic)) == 0 && cmd.check == ~cmd.secs &&
+ 	    cmd.secs >= 120 && cmd.secs <= 4 * 3600) {
+ 		s8_autotwrp_once(cmd.secs);
++		if (memcmp(cmd.test, "S8TEST1", sizeof(cmd.test)) == 0) {
++			s8_test_start();
++		}
+ 	}
+ #endif
+ 	for (;;) {
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 59de24a..70bd9a4 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -516,8 +516,24 @@ sweet_fb_trigger(bool enable)
+ #define SWEET_FB_IDMA0_PA       0x128b1000UL
+ #define SWEET_FB_REQ_ALL        ((1u << 31) | 0x3fu)
+ static vm_offset_t sweet_fb_idma;
++#if defined(DREAMLTE)
++extern "C" {
++extern volatile int s8_test_on;                 /* osfmk/kern/s8_prof.c */
++void s8_test_present(uint64_t now);
++uint32_t s8_fb_front_pa(void);
++}
++#endif
+ static const uint32_t sweet_fb_buf_pa[2] = { (uint32_t)A5_FB_PHYS, (uint32_t)SWEET_FB_BUF2_PA };
+ 
++#if defined(DREAMLTE)
++/* The buffer on the panel, for the test's screen shots (osfmk/kern/s8_prof.c). */
++uint32_t
++s8_fb_front_pa(void)
++{
++	return sweet_fb_buf_pa[sweet_fb_flip > 0 ? sweet_fb_front : 0];
++}
++#endif
++
+ /* The last flip was taken (the other buffer is free); false after 50 ms. */
+ static bool
+ sweet_fb_latched(void)
+@@ -2470,6 +2486,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 	static uint64_t tsum, tmax, wsum, first;
+ 	static uint32_t tn;
+ 	uint64_t t_end = mach_absolute_time();
++#if defined(DREAMLTE)
++	if (s8_test_on) {
++		s8_test_present(t_end);
++	}
++#endif
+ 	tsum += t_end - t_start;
+ 	wsum += t_start - t_wait;
+ 	if (t_end - t_start > tmax) {
+diff --git a/osfmk/kern/s8_prof.c b/osfmk/kern/s8_prof.c
+index 07e6926..c76328a 100644
+--- a/osfmk/kern/s8_prof.c
++++ b/osfmk/kern/s8_prof.c
+@@ -151,6 +151,371 @@ s8_prof_start(void)
+ 	}
+ }
+ 
++/*
++ * A hands-free benchmark, asked from TWRP for one boot ("S8TEST1" after the
++ * timed return request, bsd/dev/sweet_ufs.c): the same finger gestures every
++ * time through the HID touch, the frames shown during each, and where the CPUs
++ * were (2 ms samples by cross call): threads, A53 or Mongoose, kernel stacks.
++ *   S8TEST <phase>: frames ...      S8TT thread line     S8TK / S8TU stack line
++ *   S8SHOT <name> row: the screen, 120x246, RGB332 in hex
++ */
++#include <arm/cpu_data_internal.h>
++#include <arm/machine_routines.h>
++#include <kern/kalloc.h>
++
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++extern uint32_t s8_fb_front_pa(void);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define S8T_CPUS        8
++#define S8T_SAMPLES     6000
++#define S8T_FRAMES      4096
++#define S8T_DEPTH       6
++
++struct s8t_sample {
++	uint64_t tid;
++	int32_t  pid;
++	uint16_t pri;
++	uint8_t  cpu, kern;
++	uint64_t pc[S8T_DEPTH];
++};
++
++volatile int s8_test_on;
++void s8_test_present(uint64_t now);
++void s8_test_start(void);
++
++static struct s8t_sample *s8t_buf;              /* S8T_CPUS x S8T_SAMPLES */
++static volatile uint32_t s8t_n[S8T_CPUS], s8t_idle[S8T_CPUS];
++static volatile int s8t_sampling;
++static uint64_t *s8t_frame;
++static volatile uint32_t s8t_frames;
++
++void
++s8_test_present(uint64_t now)
++{
++	uint32_t i = os_atomic_inc_orig(&s8t_frames, relaxed);
++	if (s8t_frame != NULL && i < S8T_FRAMES) {
++		s8t_frame[i] = now;
++	}
++}
++
++/* In the cross call's interrupt: what this CPU was doing. */
++static void
++s8t_take(__unused void *arg)
++{
++	int cpu = cpu_number();
++	thread_t th = current_thread();
++	arm_saved_state_t *ss = getCpuDatap()->cpu_int_state;
++
++	if (!s8t_sampling || cpu >= S8T_CPUS || ss == NULL || !is_saved_state64(ss)) {
++		return;
++	}
++	if (th->state & TH_IDLE) {
++		s8t_idle[cpu]++;
++		return;
++	}
++	if (s8t_n[cpu] >= S8T_SAMPLES) {
++		return;
++	}
++	struct s8t_sample *p = &s8t_buf[cpu * S8T_SAMPLES + s8t_n[cpu]];
++	bzero(p, sizeof(*p));
++	p->tid = th->thread_id;
++	p->pid = task_pid(get_threadtask(th));
++	p->pri = (uint16_t)th->base_pri;
++	p->cpu = (uint8_t)cpu;
++	p->kern = !PSR64_IS_USER(get_saved_state_cpsr(ss));
++	p->pc[0] = get_saved_state_pc(ss);
++	p->pc[1] = get_saved_state_lr(ss);
++	if (p->kern) {
++		uint64_t fp = get_saved_state_fp(ss);
++		uint64_t lo = th->kernel_stack, hi = lo + kernel_stack_size;
++		for (int d = 2; d < S8T_DEPTH; d++) {
++			if (lo == 0 || fp < lo || fp > hi - 16 || (fp & 7)) {
++				break;
++			}
++			p->pc[d] = ((uint64_t *)fp)[1];
++			fp = ((uint64_t *)fp)[0];
++		}
++	}
++	os_compiler_barrier();
++	s8t_n[cpu]++;
++}
++
++static void
++s8t_sampler(__unused void *arg, __unused wait_result_t wr)
++{
++	static int dummy;
++	for (;;) {
++		if (s8t_sampling) {
++			(void)cpu_broadcast_xcall(NULL, TRUE, s8t_take, &dummy);
++			IOSleep(2);
++		} else {
++			IOSleep(50);
++		}
++	}
++}
++
++/* The lines that repeat most: whole samples with the same key are counted. */
++static void
++s8t_top(const char *tag, int kern, int lines)
++{
++	enum { SLOTS = 4096 };
++	struct slot { struct s8t_sample *s; uint32_t slow, fast; } *h;
++	h = kalloc_data(SLOTS * sizeof(*h), Z_WAITOK | Z_ZERO);
++	if (h == NULL) {
++		return;
++	}
++	for (int c = 0; c < S8T_CPUS; c++) {
++		for (uint32_t i = 0; i < s8t_n[c]; i++) {
++			struct s8t_sample *s = &s8t_buf[c * S8T_SAMPLES + i];
++			if (kern >= 0 && s->kern != kern) {
++				continue;
++			}
++			uint64_t key = s->tid * 2 + s->kern;
++			if (kern == 1) {
++				key = s->pc[0] ^ (s->pc[2] << 7) ^ (s->pc[3] << 13) ^ (s->pc[4] << 23) ^ (s->pc[5] << 31);
++			} else if (kern == 0) {
++				key = s->pc[0] ^ ((uint64_t)s->pid << 40);
++			}
++			uint32_t x = (uint32_t)((key * 0x9e3779b97f4a7c15ULL) >> 52);
++			for (int k = 0; k < 64; k++, x = (x + 1) % SLOTS) {
++				struct s8t_sample *o = h[x].s;
++				if (o != NULL && !(kern < 0 ? (o->tid == s->tid && o->kern == s->kern) :
++				    kern == 0 ? (o->pc[0] == s->pc[0] && o->pid == s->pid) :
++				    (o->pc[0] == s->pc[0] && memcmp(&o->pc[2], &s->pc[2], 4 * sizeof(uint64_t)) == 0))) {
++					continue;
++				}
++				h[x].s = s;
++				if (c < 4) {
++					h[x].slow++;
++				} else {
++					h[x].fast++;
++				}
++				break;
++			}
++		}
++	}
++	for (int l = 0; l < lines; l++) {
++		struct slot *b = NULL;
++		for (int i = 0; i < SLOTS; i++) {
++			if (h[i].s != NULL && (b == NULL || h[i].slow + h[i].fast > b->slow + b->fast)) {
++				b = &h[i];
++			}
++		}
++		if (b == NULL || b->slow + b->fast < 3) {
++			break;
++		}
++		char name[33] = "?";
++		proc_name(b->s->pid, name, sizeof(name));
++		if (kern < 0) {
++			printf("%s %s[%d] tid %llu pri %u %s: A53 %u Mongoose %u\n", tag, b->s->pid ? name : "kernel",
++			    b->s->pid, b->s->tid, b->s->pri, b->s->kern ? "kernel" : "user", b->slow, b->fast);
++		} else {
++			printf("%s %u %u %s %llx %llx %llx %llx %llx %llx\n", tag, b->slow, b->fast, b->s->pid ? name : "kernel",
++			    b->s->pc[0], b->s->pc[1], b->s->pc[2], b->s->pc[3], b->s->pc[4], b->s->pc[5]);
++		}
++		b->s = NULL;
++	}
++	kfree_data(h, SLOTS * sizeof(*h));
++}
++
++static void
++s8t_begin(void)
++{
++	for (int c = 0; c < S8T_CPUS; c++) {
++		s8t_n[c] = s8t_idle[c] = 0;
++	}
++	s8t_frames = 0;
++	s8t_sampling = 1;
++}
++
++static void
++s8t_end(const char *phase, uint64_t start, bool detail)
++{
++	uint64_t now = mach_absolute_time(), busy = 0, worst = 0;
++	uint32_t n = MIN(s8t_frames, S8T_FRAMES), late = 0, hist[6] = {};
++	s8t_sampling = 0;
++	IOSleep(20);
++	for (uint32_t i = 1; i < n; i++) {
++		uint64_t ms10 = (s8t_frame[i] - s8t_frame[i - 1]) / 2600;
++		if (ms10 < 2500) {                      /* a longer gap is a still screen */
++			busy += ms10;
++			late += ms10 > 500;
++			worst = MAX(worst, ms10);
++			hist[ms10 < 180 ? 0 : ms10 < 250 ? 1 : ms10 < 350 ? 2 : ms10 < 500 ? 3 : ms10 < 1000 ? 4 : 5]++;
++		}
++	}
++	uint32_t slow = 0, fast = 0, ks = 0, kf = 0, is = 0, jf = 0;
++	for (int c = 0; c < S8T_CPUS; c++) {
++		uint32_t k = 0;
++		for (uint32_t i = 0; i < s8t_n[c]; i++) {
++			k += s8t_buf[c * S8T_SAMPLES + i].kern;
++		}
++		if (c < 4) {
++			slow += s8t_n[c]; ks += k; is += s8t_idle[c];
++		} else {
++			fast += s8t_n[c]; kf += k; jf += s8t_idle[c];
++		}
++	}
++	uint64_t fps10 = busy ? (uint64_t)(n ? n - 1 : 0) * 100000 / busy : 0;
++	printf("S8TEST %s: %u frames in %llu ms, %llu.%llu fps while moving, worst gap %llu ms, over 50 ms: %u, "
++	    "gaps <18/25/35/50/100/more: %u %u %u %u %u %u\n", phase, n, (now - start) / 26000, fps10 / 10, fps10 % 10,
++	    worst / 10, late, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5]);
++	printf("S8TEST %s: samples A53 %u (kernel %u, idle %u) Mongoose %u (kernel %u, idle %u)\n", phase,
++	    slow, ks, is, fast, kf, jf);
++	if (detail) {
++		s8t_top("S8TT", -1, 24);
++		s8t_top("S8TK", 1, 50);
++		s8t_top("S8TU", 0, 40);
++	}
++}
++
++static void
++s8t_shot(const char *name)
++{
++	static char line[16 + 240 + 24];
++	uint32_t pa = s8_fb_front_pa();
++	vm_offset_t va = ml_io_map(pa, 1440 * 2960 * 4);
++	if (va == 0) {
++		return;
++	}
++	for (int y = 0; y < 246; y++) {
++		int n = snprintf(line, 40, "S8SHOT %.12s %03d ", name, y);
++		for (int x = 0; x < 120; x++) {
++			uint32_t v = *(volatile uint32_t *)(va + (vm_offset_t)(y * 12 + 6) * 5760 + (vm_offset_t)(x * 12 + 6) * 4);
++			uint8_t b = (uint8_t)(((v >> 16) & 0xe0) | ((v >> 11) & 0x1c) | ((v >> 6) & 0x03));
++			line[n++] = "0123456789abcdef"[b >> 4];
++			line[n++] = "0123456789abcdef"[b & 15];
++		}
++		line[n] = 0;
++		printf("%s\n", line);
++	}
++}
++
++static void
++s8t_drag(int x0, int y0, int x1, int y1, int ms, int hold)
++{
++	int steps = MAX(ms / 8, 1);
++	for (int i = 0; i <= steps; i++) {
++		sweet_hid_touch(0, 1, x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps);
++		IOSleep(8);
++	}
++	IOSleep((unsigned)hold);
++	sweet_hid_touch(0, 0, x1, y1);
++}
++
++static void
++s8t_tap(int x, int y)
++{
++	sweet_hid_touch(0, 1, x, y);
++	IOSleep(70);
++	sweet_hid_touch(0, 0, x, y);
++}
++
++static void
++s8t_home(void)
++{
++	s8t_drag(540, 1915, 540, 900, 150, 0);
++}
++
++static void
++s8t_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t t0 = mach_absolute_time(), t;
++	thread_t sampler;
++
++	s8t_buf = kalloc_data(S8T_CPUS * S8T_SAMPLES * sizeof(*s8t_buf), Z_WAITOK | Z_ZERO);
++	s8t_frame = kalloc_data(S8T_FRAMES * sizeof(*s8t_frame), Z_WAITOK | Z_ZERO);
++	if (s8t_buf == NULL || s8t_frame == NULL ||
++	    kernel_thread_start(s8t_sampler, NULL, &sampler) != KERN_SUCCESS) {
++		printf("S8TEST: no memory\n");
++		return;
++	}
++	thread_deallocate(sampler);
++	IOSleep(70000);
++	s8t_shot("avvio");
++	s8t_home();                                     /* unlock */
++	IOSleep(3000);
++	s8t_shot("sblocco");
++	/* Boot work (widgets, indexing) first: keep the screen on until 200 s. */
++	while (mach_absolute_time() - t0 < 200ULL * 26000000) {
++		s8t_drag(850, 1000, 250, 1000, 160, 0);
++		IOSleep(4000);
++		s8t_drag(250, 1000, 850, 1000, 160, 0);
++		IOSleep(4000);
++	}
++	s8t_home();
++	IOSleep(2000);
++	s8_test_on = 1;
++	for (int round = 1; round <= 2; round++) {
++		bool d = round == 2;
++		printf("S8TEST round %d\n", round);
++		s8t_begin();
++		t = mach_absolute_time();
++		for (int i = 0; i < 4; i++) {
++			s8t_drag(850, 1000, 250, 1000, 160, 0);
++			IOSleep(750);
++			s8t_drag(250, 1000, 850, 1000, 160, 0);
++			IOSleep(750);
++		}
++		s8t_end("pagine", t, d);
++		if (round == 1) {
++			s8t_shot("home");
++		}
++		for (int i = 0; i < 3; i++) {
++			s8t_begin();
++			t = mach_absolute_time();
++			s8t_tap(188, 465);
++			IOSleep(2000);
++			s8t_end("apri", t, d && i == 2);
++			if (round == 1 && i == 0) {
++				s8t_shot("app");
++			}
++			if (i == 1) {
++				s8t_begin();
++				t = mach_absolute_time();
++				for (int k = 0; k < 4; k++) {
++					s8t_drag(540, 1400, 540, 600, 160, 0);
++					IOSleep(700);
++				}
++				for (int k = 0; k < 4; k++) {
++					s8t_drag(540, 700, 540, 1500, 160, 0);
++					IOSleep(700);
++				}
++				s8t_end("scorri", t, d);
++			}
++			s8t_begin();
++			t = mach_absolute_time();
++			s8t_home();
++			IOSleep(1500);
++			s8t_end("chiudi", t, d && i == 2);
++		}
++		s8t_begin();
++		t = mach_absolute_time();
++		s8t_drag(540, 1915, 540, 1150, 400, 500);
++		IOSleep(1500);
++		s8t_end("recenti", t, d);
++		if (round == 1) {
++			s8t_shot("recenti");
++		}
++		s8t_home();
++		IOSleep(2000);
++	}
++	s8_test_on = 0;
++	s8t_shot("fine");
++	printf("S8TEST: end\n");
++}
++
++void
++s8_test_start(void)
++{
++	thread_t thread;
++	printf("S8TEST: gestures asked for this boot\n");
++	if (kernel_thread_start(s8t_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
+ void s8_prof_start(void);
+ void

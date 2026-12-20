@@ -1,0 +1,85 @@
+diff --git a/osfmk/corecrypto/ccsha256_ltc_compress.c b/osfmk/corecrypto/ccsha256_ltc_compress.c
+index 162c289..f6f1f13 100644
+--- a/osfmk/corecrypto/ccsha256_ltc_compress.c
++++ b/osfmk/corecrypto/ccsha256_ltc_compress.c
+@@ -79,6 +79,64 @@
+     h = t0 + t1;
+ 
+ // compress 512-bits
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++/*
++ * Galaxy S8: both core types (Cortex-A53, Mongoose M2) have the ARMv8 SHA-2
++ * instructions. Every page of code is hashed when it is first read (code
++ * signing), up to 17000 pages in 10 s of use (boot demo10b), in the C above.
++ * Kernel entry saves all SIMD registers, so they are free to use here.
++ */
++#if defined(__APPLE__)
++#define S8_SYM "_s8_sha256_hw"
++#else
++#define S8_SYM "s8_sha256_hw"
++#endif
++void s8_sha256_hw(uint32_t *state, const unsigned char *buf, size_t nblocks, const uint32_t *k);
++__asm__ (
++"	.text\n"
++"	.arch_extension crypto\n"
++"	.p2align 4\n"
++"	.macro S8QRND m0, m1, m2, m3\n"
++"	ld1	{v16.4s}, [x4], #16\n"
++"	add	v17.4s, v16.4s, \\m0\\().4s\n"
++"	mov	v2.16b, v0.16b\n"
++"	sha256h	q0, q1, v17.4s\n"
++"	sha256h2 q1, q2, v17.4s\n"
++"	.endm\n"
++"	.macro S8QRNDS m0, m1, m2, m3\n"
++"	S8QRND	\\m0, \\m1, \\m2, \\m3\n"
++"	sha256su0 \\m0\\().4s, \\m1\\().4s\n"
++"	sha256su1 \\m0\\().4s, \\m2\\().4s, \\m3\\().4s\n"
++"	.endm\n"
++S8_SYM ":\n"
++"	cbz	x2, 2f\n"
++"	ld1	{v0.4s, v1.4s}, [x0]\n"
++"1:	ld1	{v4.16b, v5.16b, v6.16b, v7.16b}, [x1], #64\n"
++"	rev32	v4.16b, v4.16b\n"
++"	rev32	v5.16b, v5.16b\n"
++"	rev32	v6.16b, v6.16b\n"
++"	rev32	v7.16b, v7.16b\n"
++"	mov	v18.16b, v0.16b\n"
++"	mov	v19.16b, v1.16b\n"
++"	mov	x4, x3\n"
++"	.rept 3\n"
++"	S8QRNDS	v4, v5, v6, v7\n"
++"	S8QRNDS	v5, v6, v7, v4\n"
++"	S8QRNDS	v6, v7, v4, v5\n"
++"	S8QRNDS	v7, v4, v5, v6\n"
++"	.endr\n"
++"	S8QRND	v4, v5, v6, v7\n"
++"	S8QRND	v5, v6, v7, v4\n"
++"	S8QRND	v6, v7, v4, v5\n"
++"	S8QRND	v7, v4, v5, v6\n"
++"	add	v0.4s, v0.4s, v18.4s\n"
++"	add	v1.4s, v1.4s, v19.4s\n"
++"	subs	x2, x2, #1\n"
++"	b.ne	1b\n"
++"	st1	{v0.4s, v1.4s}, [x0]\n"
++"2:	ret\n"
++);
++#endif
+ void
+ ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in)
+ {
+@@ -88,6 +146,15 @@ ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in)
+ 	uint32_t *s = ccdigest_u32(state);
+ 	const unsigned char *buf = in;
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	uint64_t isar0;
++	__asm__ ("mrs %0, ID_AA64ISAR0_EL1" : "=r" (isar0));
++	if (((isar0 >> 12) & 0xf) != 0) {
++		s8_sha256_hw(s, buf, nblocks, ccsha256_K);
++		return;
++	}
++#endif
++
+ 	while (nblocks--) {
+ 		// schedule W 0..15
+ 		for (i = 0; i < 16; i += 1) {
