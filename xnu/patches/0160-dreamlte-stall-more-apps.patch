@@ -1,13 +1,107 @@
 diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
-index 92262ba..3fbc572 100644
+index 92262ba..4c8f3e1 100644
 --- a/osfmk/kern/s8_load.c
 +++ b/osfmk/kern/s8_load.c
-@@ -147,10 +147,17 @@ s8_stall_thread(const char *app, int pid, unsigned tick, unsigned idx, thread_t
- static void
- s8_stall_bt(void)
+@@ -144,79 +144,110 @@ s8_stall_thread(const char *app, int pid, unsigned tick, unsigned idx, thread_t
+ 	}
+ }
+ 
+-static void
+-s8_stall_bt(void)
++static int
++s8_stall_pid(const char *app)
  {
 -	static const char *const apps[] = { "MobilePhone", "MobileSlideShow", "MobileSMS", "Camera" };
 -	static struct { int pid; unsigned n; } seen[4];
++	for (unsigned i = 0; i < s8_nprev; i++) {
++		char name[33] = "";
++		if (s8_prev[i].pid > 0) {
++			proc_name(s8_prev[i].pid, name, sizeof(name));
++			if (strncmp(name, app, sizeof(name)) == 0) {
++				return s8_prev[i].pid;
++			}
++		}
++	}
++	return 0;
++}
++
++/* Returns false if the program has too few threads to count as opened. */
++static bool
++s8_stall_dump(const char *app, int pid, unsigned tick, unsigned want, int minthreads)
++{
++	task_t task, found = TASK_NULL;
++	thread_t threads[S8_STALL_THREADS];
++	unsigned nthreads = 0;
+ 
+-	for (unsigned a = 0; a < 4; a++) {
+-		task_t task, found = TASK_NULL;
+-		int pid = 0;
+-		/* names first (proc_name takes the process list lock), then the task */
+-		for (unsigned i = 0; i < s8_nprev && pid == 0; i++) {
+-			char name[33] = "";
+-			if (s8_prev[i].pid > 0) {
+-				proc_name(s8_prev[i].pid, name, sizeof(name));
+-				if (strncmp(name, apps[a], sizeof(name)) == 0) {
+-					pid = s8_prev[i].pid;
++	lck_mtx_lock(&tasks_threads_lock);
++	queue_iterate(&tasks, task, task_t, tasks) {
++		if (task_pid(task) == pid) {
++			task_reference(task);
++			found = task;
++			break;
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	if (found == TASK_NULL) {
++		return false;
++	}
++	if (found->thread_count >= minthreads) {
++		thread_t thread;
++		task_lock(found);
++		if (found->active) {
++			/* the oldest first: main */
++			queue_iterate(&found->threads, thread, thread_t, task_threads) {
++				if (nthreads == want) {
++					break;
+ 				}
++				thread_reference(thread);
++				threads[nthreads++] = thread;
+ 			}
+ 		}
+-		if (pid == 0) {
+-			continue;
++		task_unlock(found);
++	}
++	if (nthreads != 0) {
++		uint64_t slide = 0;
++		vm_shared_region_t sr = vm_shared_region_get(found);
++		if (sr != NULL) {
++			slide = sr->sr_slide;
++			vm_shared_region_deallocate(sr);
+ 		}
+-		lck_mtx_lock(&tasks_threads_lock);
+-		queue_iterate(&tasks, task, task_t, tasks) {
+-			if (task_pid(task) == pid) {
+-				task_reference(task);
+-				found = task;
+-				break;
+-			}
++		printf("S8STALL %s[%d] %u slide 0x%llx mh 0x%llx threads %u\n", app, pid, tick,
++		    slide, (uint64_t)found->mach_header_vm_address, nthreads);
++		for (unsigned i = 0; i < nthreads; i++) {
++			s8_stall_thread(app, pid, tick, i, threads[i]);
++			thread_deallocate(threads[i]);
+ 		}
+-		lck_mtx_unlock(&tasks_threads_lock);
+-		if (found == TASK_NULL) {
++	}
++	task_deallocate(found);
++	return nthreads != 0;
++}
++
++static void
++s8_stall_bt(void)
++{
 +	/* Notes and Wallet stay white too (demo8, demo9); the rest came with demo9 */
 +	static const char *const apps[] = {
 +		"MobilePhone", "MobileSlideShow", "MobileNotes", "Passbook", "Health",
@@ -17,9 +111,61 @@ index 92262ba..3fbc572 100644
 +	};
 +	enum { S8_STALL_APPS = sizeof(apps) / sizeof(apps[0]) };
 +	static struct { int pid; unsigned n; } seen[S8_STALL_APPS];
- 
--	for (unsigned a = 0; a < 4; a++) {
++
 +	for (unsigned a = 0; a < S8_STALL_APPS; a++) {
- 		task_t task, found = TASK_NULL;
- 		int pid = 0;
- 		/* names first (proc_name takes the process list lock), then the task */
++		int pid = s8_stall_pid(apps[a]);
++		if (pid == 0) {
+ 			continue;
+ 		}
+ 		if (seen[a].pid != pid) {
+ 			seen[a].pid = pid;
+ 			seen[a].n = 0;
+ 		}
+-		thread_t threads[S8_STALL_THREADS];
+-		unsigned nthreads = 0;
++		if (seen[a].n >= 3) {
++			continue;
++		}
+ 		/* iOS starts these apps in advance and parks them in dyld, with one
+ 		 * thread: only an app that was really opened counts (boot demo2). */
+-		if (seen[a].n < 3 && found->thread_count > 2) {
+-			unsigned want = ++seen[a].n == 2 ? S8_STALL_THREADS : 1;
+-			thread_t thread;
+-			task_lock(found);
+-			if (found->active) {
+-				/* the oldest first: main */
+-				queue_iterate(&found->threads, thread, thread_t, task_threads) {
+-					if (nthreads == want) {
+-						break;
+-					}
+-					thread_reference(thread);
+-					threads[nthreads++] = thread;
+-				}
+-			}
+-			task_unlock(found);
++		unsigned tick = seen[a].n + 1;
++		if (!s8_stall_dump(apps[a], pid, tick, tick == 2 ? S8_STALL_THREADS : 1, 3)) {
++			continue;
+ 		}
+-		if (nthreads != 0) {
+-			uint64_t slide = 0;
+-			vm_shared_region_t sr = vm_shared_region_get(found);
+-			if (sr != NULL) {
+-				slide = sr->sr_slide;
+-				vm_shared_region_deallocate(sr);
+-			}
+-			printf("S8STALL %s[%d] %u slide 0x%llx mh 0x%llx threads %u\n", apps[a], pid, seen[a].n,
+-			    slide, (uint64_t)found->mach_header_vm_address, nthreads);
+-			for (unsigned i = 0; i < nthreads; i++) {
+-				s8_stall_thread(apps[a], pid, seen[a].n, i, threads[i]);
+-				thread_deallocate(threads[i]);
+-			}
++		seen[a].n = tick;
++		/* accountsd logged nothing more after Notes' request (demo9): is it stuck too? */
++		if (tick == 2 && (pid = s8_stall_pid("accountsd")) != 0) {
++			(void)s8_stall_dump("accountsd", pid, tick, S8_STALL_THREADS, 1);
+ 		}
+-		task_deallocate(found);
+ 	}
+ }
+ 

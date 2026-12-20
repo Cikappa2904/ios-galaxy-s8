@@ -1,0 +1,56 @@
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 8919806..d824638 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -445,6 +445,42 @@ static struct mac_policy_conf sweet_amfi_mac_conf = {
+ 
+ static mac_policy_handle_t sweet_amfi_mac_handle;
+ 
++/*
++ * Policy "AMFI": dyld asks __mac_syscall("AMFI", 0x5a, { uint64_t in flags,
++ * uint64_t *out flags }) what this process may do (dyld 20H392,
++ * amfi_check_dyld_policy_self). Without a policy of that name the call
++ * fails, dyld takes 0 and refuses @rpath: "security policy does not allow @
++ * path expansion". Podcasts died at launch that way (demo9), and Books and
++ * Music carry their own frameworks too. Answer "@ paths allowed" (bit 0)
++ * and nothing else: DYLD_ variables stay ignored as before. Every other
++ * call keeps the old answer, ENOPOLICY.
++ */
++static int
++sweet_amfi_syscall(__unused struct proc *p, int call, user_addr_t arg)
++{
++	uint64_t a[2] = { 0 };
++	uint64_t flags = 1;
++	int err;
++
++	if (call != 0x5a) {
++		return ENOPOLICY;
++	}
++	err = copyin(arg, a, sizeof(a));
++	return err != 0 ? err : copyout(&flags, (user_addr_t)a[1], sizeof(flags));
++}
++
++static const struct mac_policy_ops sweet_amfi_call_mac_ops = {
++	.mpo_policy_syscall = sweet_amfi_syscall,
++};
++
++static struct mac_policy_conf sweet_amfi_call_mac_conf = {
++	.mpc_name = "AMFI",
++	.mpc_fullname = PORT_NAME " AMFI calls from dyld",
++	.mpc_ops = &sweet_amfi_call_mac_ops,
++};
++
++static mac_policy_handle_t sweet_amfi_call_mac_handle;
++
+ /* Called from bsd_init once MAC policies can register, before any exec. */
+ void sweet_amfi_policy_register(void);
+ 
+@@ -457,5 +493,8 @@ sweet_amfi_policy_register(void)
+ 	error = mac_policy_register(&sweet_sandbox_mac_conf, &sweet_sandbox_mac_handle, NULL);
+ 	printf(PORT_NAME " Sandbox: permissive policy %s (%d)\n",
+ 	    error ? "NOT registered" : "registered", error);
++	error = mac_policy_register(&sweet_amfi_call_mac_conf, &sweet_amfi_call_mac_handle, NULL);
++	printf(PORT_NAME " AMFI: dyld policy %s (%d)\n",
++	    error ? "NOT registered" : "registered", error);
+ }
+ #endif /* SWEET || A5XELTE */
