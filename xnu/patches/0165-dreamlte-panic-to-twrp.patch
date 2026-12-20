@@ -1,0 +1,66 @@
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index 437adb1..aaa50a2 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1309,6 +1309,10 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ 		 * hooked up for embedded
+ 		 */
+ 		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options);
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		extern void s8_panic_to_recovery(void);         /* osfmk/kern/s8_load.c */
++		s8_panic_to_recovery();
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+ 		INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_POSTLOG);
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index 4c8f3e1..cfa4591 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -272,6 +272,26 @@ s8_autotwrp_once(uint32_t secs)
+ 	printf("S8: back to recovery %u s after start, this boot only\n", secs);
+ }
+ 
++/*
++ * After a panic the phone stood still until someone held its keys. From the
++ * panic path (osfmk/kern/debug.c), log written: the same reset into TWRP.
++ * The PMU is mapped beforehand, nothing here allocates or takes a lock.
++ */
++static vm_offset_t s8_panic_pmu;
++void s8_panic_to_recovery(void);
++
++void
++s8_panic_to_recovery(void)
++{
++	if (s8_panic_pmu == 0) {
++		return;
++	}
++	*(volatile uint32_t *)(s8_panic_pmu + 0x808) = 0x12345678;
++	*(volatile uint32_t *)(s8_panic_pmu + 0x80c) = 0x12345674;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(s8_panic_pmu + 0x400) = 1;
++}
++
+ void
+ s8_reboot_to_recovery(const char *why)
+ {
+@@ -341,6 +361,7 @@ s8_load_start(void)
+ 	uint32_t on = 1;
+ 	thread_t thread;
+ 
++	s8_panic_pmu = ml_io_map(0x16480000UL, 0x1000);
+ 	PE_parse_boot_argn("s8load", &on, sizeof(on));
+ 	PE_parse_boot_argn("s8autotwrp", &s8_autotwrp, sizeof(s8_autotwrp));
+ 	if (on && kernel_thread_start(s8_load_thread, NULL, &thread) == KERN_SUCCESS) {
+@@ -349,6 +370,11 @@ s8_load_start(void)
+ }
+ 
+ #elif defined(ARM64_BOARD_CONFIG_A5XELTE)
++void s8_panic_to_recovery(void);
++void
++s8_panic_to_recovery(void)
++{
++}
+ void s8_load_start(void);
+ void
+ s8_load_start(void)

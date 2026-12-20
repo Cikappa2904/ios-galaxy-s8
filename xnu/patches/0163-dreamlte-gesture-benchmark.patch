@@ -30,10 +30,10 @@ index 8812ca4..c2cb129 100644
  #endif
  	for (;;) {
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 59de24a..70bd9a4 100644
+index 59de24a..224ec6e 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -516,8 +516,24 @@ sweet_fb_trigger(bool enable)
+@@ -516,8 +516,28 @@ sweet_fb_trigger(bool enable)
  #define SWEET_FB_IDMA0_PA       0x128b1000UL
  #define SWEET_FB_REQ_ALL        ((1u << 31) | 0x3fu)
  static vm_offset_t sweet_fb_idma;
@@ -41,24 +41,36 @@ index 59de24a..70bd9a4 100644
 +extern "C" {
 +extern volatile int s8_test_on;                 /* osfmk/kern/s8_prof.c */
 +void s8_test_present(uint64_t now);
-+uint32_t s8_fb_front_pa(void);
++uintptr_t s8_fb_front_kva(void);
 +}
++#endif
++#if defined(DREAMLTE)
++static uintptr_t s8_fb_buf1;                    /* kernel address of the first panel buffer */
 +#endif
  static const uint32_t sweet_fb_buf_pa[2] = { (uint32_t)A5_FB_PHYS, (uint32_t)SWEET_FB_BUF2_PA };
  
 +#if defined(DREAMLTE)
-+/* The buffer on the panel, for the test's screen shots (osfmk/kern/s8_prof.c). */
-+uint32_t
-+s8_fb_front_pa(void)
++/* The buffer on the panel, for the test's screen shots (osfmk/kern/s8_prof.c),
++ * where it is already mapped: ml_io_map of 17 MiB panics (boot demo12). */
++uintptr_t
++s8_fb_front_kva(void)
 +{
-+	return sweet_fb_buf_pa[sweet_fb_flip > 0 ? sweet_fb_front : 0];
++	return sweet_fb_flip > 0 && sweet_fb_front ? sweet_fb_buf2 : s8_fb_buf1;
 +}
 +#endif
 +
  /* The last flip was taken (the other buffer is free); false after 50 ms. */
  static bool
  sweet_fb_latched(void)
-@@ -2470,6 +2486,11 @@ AppleCLCD::present(const uint8_t *rec)
+@@ -578,6 +598,7 @@ sweet_fb_flip_test(uintptr_t pixels, uint32_t bpr, uint32_t w, uint32_t h)
+ {
+ 	uint32_t want = 0;
+ 	sweet_fb_flip = 0;
++	s8_fb_buf1 = pixels;
+ 	if (!PE_parse_boot_argn("sweetfb_flip", &want, sizeof(want)) || want == 0) {
+ 		return;
+ 	}
+@@ -2470,6 +2491,11 @@ AppleCLCD::present(const uint8_t *rec)
  	static uint64_t tsum, tmax, wsum, first;
  	static uint32_t tn;
  	uint64_t t_end = mach_absolute_time();
@@ -71,10 +83,10 @@ index 59de24a..70bd9a4 100644
  	wsum += t_start - t_wait;
  	if (t_end - t_start > tmax) {
 diff --git a/osfmk/kern/s8_prof.c b/osfmk/kern/s8_prof.c
-index 07e6926..c76328a 100644
+index 07e6926..ffa5b52 100644
 --- a/osfmk/kern/s8_prof.c
 +++ b/osfmk/kern/s8_prof.c
-@@ -151,6 +151,371 @@ s8_prof_start(void)
+@@ -151,6 +151,369 @@ s8_prof_start(void)
  	}
  }
  
@@ -91,8 +103,7 @@ index 07e6926..c76328a 100644
 +#include <kern/kalloc.h>
 +
 +extern void sweet_hid_touch(int finger, int down, int x, int y);
-+extern uint32_t s8_fb_front_pa(void);
-+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern uintptr_t s8_fb_front_kva(void);
 +
 +#define S8T_CPUS        8
 +#define S8T_SAMPLES     6000
@@ -174,7 +185,7 @@ index 07e6926..c76328a 100644
 +	static int dummy;
 +	for (;;) {
 +		if (s8t_sampling) {
-+			(void)cpu_broadcast_xcall(NULL, TRUE, s8t_take, &dummy);
++			(void)cpu_broadcast_immediate_xcall(NULL, TRUE, s8t_take, &dummy);
 +			IOSleep(2);
 +		} else {
 +			IOSleep(50);
@@ -301,8 +312,7 @@ index 07e6926..c76328a 100644
 +s8t_shot(const char *name)
 +{
 +	static char line[16 + 240 + 24];
-+	uint32_t pa = s8_fb_front_pa();
-+	vm_offset_t va = ml_io_map(pa, 1440 * 2960 * 4);
++	uintptr_t va = s8_fb_front_kva();
 +	if (va == 0) {
 +		return;
 +	}
