@@ -1,0 +1,25 @@
+diff --git a/osfmk/kern/s8_load.c b/osfmk/kern/s8_load.c
+index 92262ba..3fbc572 100644
+--- a/osfmk/kern/s8_load.c
++++ b/osfmk/kern/s8_load.c
+@@ -147,10 +147,17 @@ s8_stall_thread(const char *app, int pid, unsigned tick, unsigned idx, thread_t
+ static void
+ s8_stall_bt(void)
+ {
+-	static const char *const apps[] = { "MobilePhone", "MobileSlideShow", "MobileSMS", "Camera" };
+-	static struct { int pid; unsigned n; } seen[4];
++	/* Notes and Wallet stay white too (demo8, demo9); the rest came with demo9 */
++	static const char *const apps[] = {
++		"MobilePhone", "MobileSlideShow", "MobileNotes", "Passbook", "Health",
++		"Freeform", "Books", "Music", "Podcasts", "Maps", "Weather", "VoiceMemos",
++		"MobileMail", "Home", "Stocks", "SequoiaTranslator", "FaceTime", "AppleTV",
++		"TV", "Fitness",
++	};
++	enum { S8_STALL_APPS = sizeof(apps) / sizeof(apps[0]) };
++	static struct { int pid; unsigned n; } seen[S8_STALL_APPS];
+ 
+-	for (unsigned a = 0; a < 4; a++) {
++	for (unsigned a = 0; a < S8_STALL_APPS; a++) {
+ 		task_t task, found = TASK_NULL;
+ 		int pid = 0;
+ 		/* names first (proc_name takes the process list lock), then the task */
