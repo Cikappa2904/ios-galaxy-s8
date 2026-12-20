@@ -1,0 +1,142 @@
+diff --git a/bsd/dev/dreamlte_s8.c b/bsd/dev/dreamlte_s8.c
+index 2ce5a5c..57d8da1 100644
+--- a/bsd/dev/dreamlte_s8.c
++++ b/bsd/dev/dreamlte_s8.c
+@@ -25,6 +25,7 @@
+ #include <sys/kauth.h>
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
++#include <kern/kalloc.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/kern_types.h>
+@@ -128,6 +129,8 @@ s8mali_dev_init(void)
+ 
+ #define S8OVL_DIR  1
+ #define S8OVL_FILE 2
++#define S8OVL_COPY 3    /* the data is the NUL-terminated path of a file on disk */
++#define S8OVL_COPY_CHUNK (1024 * 1024)
+ 
+ struct s8ovl_entry {
+ 	uint32_t kind, mode, uid, gid;
+@@ -172,6 +175,73 @@ s8ovl_write(const char *path, const struct s8ovl_entry *e, const uint8_t *data,
+ 	return err ? err : s8ovl_owner(path, e, ctx);
+ }
+ 
++/*
++ * Copy a file that is already on the disk, for programs too big for the BOOT
++ * partition: Apple's own apps lie unused in /private/var/staged_system_apps.
++ * The source is only read. A destination of the same size is left alone
++ * (*same), so the copy happens on one boot; a copy cut short has another
++ * size and is done again.
++ */
++static int
++s8ovl_copy(const char *path, const struct s8ovl_entry *e, const char *from, bool *same,
++    uint64_t *copied, vfs_context_t ctx)
++{
++	vnode_t src = NULLVP, dst = NULLVP;
++	struct vnode_attr va;
++	uint64_t size, off = 0;
++	int err = vnode_open(from, FREAD | O_NOFOLLOW, 0, 0, &src, ctx);
++	if (err != 0) {
++		return err;
++	}
++	VATTR_INIT(&va);
++	VATTR_WANTED(&va, va_data_size);
++	err = vnode_isreg(src) ? vnode_getattr(src, &va, ctx) : EINVAL;
++	if (err != 0) {
++		vnode_close(src, FREAD, ctx);
++		return err;
++	}
++	size = va.va_data_size;
++	if (vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW, &dst, ctx) == 0) {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_data_size);
++		*same = vnode_isreg(dst) && vnode_getattr(dst, &va, ctx) == 0 &&
++		    va.va_data_size == size;
++		vnode_put(dst);
++		if (*same) {
++			vnode_close(src, FREAD, ctx);
++			return 0;
++		}
++	}
++	uint8_t *buf = kalloc_data(S8OVL_COPY_CHUNK, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_close(src, FREAD, ctx);
++		return ENOMEM;
++	}
++	dst = NULLVP;
++	err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, (int)(e->mode & 07777),
++	    0, &dst, ctx);
++	while (err == 0 && off < size) {
++		int n = (int)MIN(size - off, (uint64_t)S8OVL_COPY_CHUNK), resid = 0;
++		err = vn_rdwr(UIO_READ, src, (caddr_t)buf, n, (off_t)off, UIO_SYSSPACE,
++		    IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		if (err == 0 && resid == 0) {
++			err = vn_rdwr(UIO_WRITE, dst, (caddr_t)buf, n, (off_t)off, UIO_SYSSPACE,
++			    IO_UNIT | IO_SYNC, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++		}
++		if (err == 0 && resid != 0) {
++			err = EIO;
++		}
++		off += (uint64_t)n;
++	}
++	if (dst != NULLVP) {
++		vnode_close(dst, FWRITE, ctx);
++	}
++	vnode_close(src, FREAD, ctx);
++	kfree_data(buf, S8OVL_COPY_CHUNK);
++	*copied += err == 0 ? size : 0;
++	return err ? err : s8ovl_owner(path, e, ctx);
++}
++
+ static void
+ s8ovl_install(void)
+ {
+@@ -195,7 +265,8 @@ s8ovl_install(void)
+ 	memcpy(&count, b + 8, 4);
+ 	vfs_context_t ctx = vfs_context_kernel();
+ 	uint64_t off = 16;
+-	unsigned written = 0, failed = 0;
++	unsigned written = 0, failed = 0, kept = 0;
++	uint64_t copied = 0;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		struct s8ovl_entry e;
+ 		if (off + sizeof(e) > len) {
+@@ -211,6 +282,7 @@ s8ovl_install(void)
+ 		const char *path = (const char *)(b + off);
+ 		off = (off + e.pathlen + 7) & ~7ULL;
+ 		int err;
++		bool same = false, quiet = false;
+ 		if (e.kind == S8OVL_DIR) {
+ 			err = s8_kernel_mkdir(path, (int)(e.mode & 07777));
+ 			if (err == 0 || err == EEXIST) {
+@@ -219,6 +291,12 @@ s8ovl_install(void)
+ 		} else if (e.kind == S8OVL_FILE && e.size <= len - off && e.size < (1ULL << 30)) {
+ 			err = s8ovl_write(path, &e, b + off, ctx);
+ 			off = (off + e.size + 7) & ~7ULL;
++		} else if (e.kind == S8OVL_COPY && e.size >= 2 && e.size <= 1024 &&
++		    e.size <= len - off && b[off] == '/' && b[off + e.size - 1] == 0) {
++			err = s8ovl_copy(path, &e, (const char *)(b + off), &same, &copied, ctx);
++			off = (off + e.size + 7) & ~7ULL;
++			kept += same;
++			quiet = err == 0;       /* thousands of them: only failures */
+ 		} else {
+ 			printf("S8 OVERLAY: bad entry %u (%s)\n", i, path);
+ 			break;
+@@ -228,9 +306,13 @@ s8ovl_install(void)
+ 		} else {
+ 			failed++;
+ 		}
+-		printf("S8 OVERLAY: %s %s -> %d\n", e.kind == S8OVL_DIR ? "dir " : "file", path, err);
++		if (!quiet) {
++			printf("S8 OVERLAY: %s %s -> %d\n", e.kind == S8OVL_DIR ? "dir " :
++			    e.kind == S8OVL_COPY ? "copy" : "file", path, err);
++		}
+ 	}
+-	printf("S8 OVERLAY: %u written, %u failed\n", written, failed);
++	printf("S8 OVERLAY: %u written, %u failed, %llu KiB copied, %u already there\n",
++	    written, failed, copied / 1024, kept);
+ }
+ 
+ /*

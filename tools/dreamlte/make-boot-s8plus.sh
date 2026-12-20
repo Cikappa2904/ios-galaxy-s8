@@ -22,7 +22,7 @@ common=(debug=0xc serial=3 keepsyms=1 -enable_kprintf_spam -noprogress
 	rd=ufsroot0 ufsroot=USERDATA ufsrw=1
 	unentitled_ios_sim_launch=1 ignition_level=1 launchd_unsecure_cache=1
 	wdt=-1 wdt_test=no_user_checkin
-	a5touchprobe=0 a5fb_keep_on=1 a5fb_noconsole=1 sweetfb_native=1)
+	a5touchprobe=0 a5fb_keep_on=0 a5fb_noconsole=1 sweetfb_native=1)
 noexec=vmd,bluetoothd,fairplayd.H2,nanotimekitcompaniond,locationd,WirelessRadioManagerd,CommCenterMobileHelper,AegirPoster,KonaSynthesizer,MacinTalkAUSP,SiriTTSSynthesizerAU
 
 case $mode in
